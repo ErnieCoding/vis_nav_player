@@ -31,6 +31,7 @@ import cv2
 import numpy as np
 from nav.data import read_image
 from nav.follower import ALIGNED_DEG, ARC_DEG, GOOD_EXPLAINED, TICK_DEG
+from nav.geometry import relative_pose
 from nav.homing import TURN_EXPLAINED
 from nav.localizer import TICKS_PER_PHOTO
 from nav.place_recognition import RECOGNIZERS
@@ -49,6 +50,9 @@ LOCALIZE_TICKS = 4  # driving: localize every this many ticks (nav_agent decides
 LOOSEN_TICKS = 6 * TICKS_PER_PHOTO  # X on a recorded drive: spread the belief this far
 FACE_DEG = 5.0  # at the goal: "facing it" within this many degrees of the front view
 NOTE_S = 4.0  # one-off messages ("shortcut given up") stay up this long
+SPOT_M = 0.10  # driving straight, the explorer's photos are about this far apart
+ROUTE_TURN_DEG = 20.0  # route directions: turns smaller than this are part of a straight run
+ROUTE_STEPS = 4  # route directions shown
 BLOCKED_DIFF = 2.0  # a 1-tick drive that changed the mean pixel by less than this hit a wall
 BLOCKED_TICKS = 3  # ...this many in a row: say so
 DRIVES = Action.FORWARD | Action.BACKWARD
@@ -91,6 +95,8 @@ class GuidedAgent(NavAgent):
     def __init__(self, data_dir: Path, recognizer: str = "vlad") -> None:
         super().__init__(data_dir, recognizer)
         self._photos: dict[str, np.ndarray] = {}
+        self._crossings: dict[tuple[int, int], float] = {}  # turn across a shortcut
+        self._route: tuple[tuple, list[str], float] = ((), [], 0.0)  # (path key, steps, metres)
         self.front_view: np.ndarray | None = None
         self._reset_guide()
 
@@ -204,7 +210,7 @@ class GuidedAgent(NavAgent):
             self.localizer.predict(obs.step - self.last_step)
         self.localizer.update(self.recognizer.describe(obs.image))
         self.last_step = obs.step
-        self.node, self.confidence = self.localizer.estimate()
+        self.take_estimate(obs)
         self.path = plan_path(self.map.graph, self.node, self.goal_nodes)
         if not self.path:
             self.leg = None
@@ -351,7 +357,10 @@ class GuidedAgent(NavAgent):
 
     def hud(self) -> list[str]:
         mode = "AUTOPILOT" if self.autopilot else "you drive"
-        return [f"{mode}   A autopilot   X wrong hint   SPACE x2 check in"]
+        return [
+            f"{mode}   A: autopilot on/off   X: hint is wrong",
+            "SPACE x2: check in   ESC x2: quit",
+        ]
 
     def panel(self):
         if self.viewer is None:
@@ -374,16 +383,64 @@ class GuidedAgent(NavAgent):
             where = ("LOCATION: UNSURE", COLOURS["turn"])
         else:
             where = ("LOCATION: LOST", COLOURS["lost"])
-        spots = f"{self.spots_left} spots to go" if self.path else "no route"
-        return [
-            ("AUTOPILOT" if self.autopilot else "YOU DRIVE", TEXT),
-            (spots, TEXT),
-            where,
-            ("A  autopilot on/off", DIM),
-            ("X  hint is wrong", DIM),
-            ("SPACE x2  check in", DIM),
-            ("ESC x2  quit", DIM),
-        ]
+        steps, metres = self.route_steps()
+        togo = f"~{metres:.0f} m to go ({self.spots_left})" if self.path else "no route"
+        lines = [("AUTOPILOT" if self.autopilot else "YOU DRIVE", TEXT), (togo, TEXT), where]
+        lines.append(("ROUTE AHEAD:", DIM))
+        lines += [(f"{i + 1}. {step}", TEXT) for i, step in enumerate(steps)]
+        return lines
+
+    def route_steps(self) -> tuple[list[str], float]:
+        """The planned path as driving directions -- straight runs ("fwd 1.2 m", "back
+        0.4 m") and turns ("left 90") -- for the next ROUTE_STEPS, and the metres of
+        driving left in all. Turns come from the spots' heading tables (and, across a
+        shortcut, from the two photos); a straight run counts SPOT_M per spot."""
+        path = self.path
+        key = (path[0], path[-1], len(path)) if path else ()
+        if key == self._route[0]:
+            return self._route[1], self._route[2]
+        spot, graph, steps = self.spots.spot, self.map.graph, []
+        run, way, metres, enter = 0, 0, 0.0, path[0] if path else None
+
+        def flush() -> None:
+            if run and len(steps) < ROUTE_STEPS:
+                steps.append(f"{'back' if way < 0 else 'fwd'} {run * SPOT_M:.1f} m")
+
+        for a, b in zip(path, path[1:], strict=False):
+            if spot[a] == spot[b]:
+                continue
+            turn = self.spots.turn_between(enter, a) if enter != a else 0.0
+            if graph[a][b]["kind"] == "shortcut":
+                turn = (turn + self.crossing(a, b) + 180.0) % 360.0 - 180.0
+                if abs(turn) >= ROUTE_TURN_DEG:
+                    flush()
+                    run = 0
+                    if len(steps) < ROUTE_STEPS:
+                        steps.append(f"{'left' if turn > 0 else 'right'} {abs(turn):.0f}")
+                enter = b
+                continue
+            if abs(turn) >= ROUTE_TURN_DEG:
+                flush()
+                run = 0
+                if len(steps) < ROUTE_STEPS:
+                    steps.append(f"{'left' if turn > 0 else 'right'} {abs(turn):.0f}")
+            d = 1 if b > a else -1
+            if run and d != way:
+                flush()
+                run = 0
+            way, run, metres, enter = d, run + 1, metres + SPOT_M, b
+        flush()
+        self._route = (key, steps, metres)
+        return steps, metres
+
+    def crossing(self, a: int, b: int) -> float:
+        """Degrees (+ = left) from photo a's heading to photo b's, across a shortcut."""
+        if (a, b) not in self._crossings:
+            fa = self.matcher.photo_features(self.map.photos[a])
+            fb = self.matcher.photo_features(self.map.photos[b])
+            pose = relative_pose(*self.matcher.match(fa, fb))
+            self._crossings[(a, b)] = 0.0 if pose is None else pose[0]
+        return self._crossings[(a, b)]
 
 
 def render_panel(hint: Hint, status: list, note: str) -> np.ndarray:
@@ -427,8 +484,8 @@ def render_panel(hint: Hint, status: list, note: str) -> np.ndarray:
     # status
     x1 = 850
     for i, (text, tone) in enumerate(status):
-        size = fitted(text, PANEL_W - x1 - 8, 0.6 if i < 3 else 0.5, 1)
-        cv2.putText(canvas, text, (x1, 30 + 33 * i), FONT, size, tone, 1, cv2.LINE_AA)
+        size = fitted(text, PANEL_W - x1 - 8, 0.6 if i < 3 else 0.55, 1)
+        cv2.putText(canvas, text, (x1, 28 + 30 * i), FONT, size, tone, 1, cv2.LINE_AA)
     return canvas
 
 
