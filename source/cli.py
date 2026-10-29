@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 from pathlib import Path
 
@@ -90,7 +91,25 @@ def run_options(args: argparse.Namespace) -> dict:
         # The SDK's local session defaults to a 60,000-step budget and no anti-aliasing;
         # use the challenge's budget and render the way the server does.
         options.update(max_steps=args.max_steps, msaa=4)
+        # The texture pack now, before run() opens the viewer: on Linux, once pygame's window
+        # exists the simulator's GPU setup panics (EGL "BadAccess").
+        options["textures"] = local_textures()
     return options
+
+
+@functools.cache
+def local_textures():
+    """The local simulator's texture pack, loaded once per process (downloaded on first use)."""
+    try:
+        import vis_nav_sim as sim
+    except ImportError:
+        raise SystemExit(
+            "--local needs the vis-nav-sim package, which `uv sync` installs; run it again"
+        ) from None
+    try:
+        return sim.Textures.find()
+    except FileNotFoundError as exc:
+        raise SystemExit(str(exc)) from None
 
 
 def exploration_data(args: argparse.Namespace, data_dir: str | None) -> Path:
@@ -116,16 +135,9 @@ def record_exploration_data(seed: int, dest: str | Path = "data") -> Path:
     path = Path(dest) / f"local-{seed}"
     if (path / "target.jpg").exists():
         return path
-    try:
-        import vis_nav_sim as sim
-    except ImportError:
-        raise SystemExit(
-            "--local needs the vis-nav-sim package, which `uv sync` installs; run it again"
-        ) from None
-    try:
-        textures = sim.Textures.find()
-    except FileNotFoundError as exc:
-        raise SystemExit(str(exc)) from None
+    textures = local_textures()
+    import vis_nav_sim as sim
+
     print(f"recording exploration data for local maze {seed} into {path} ...", flush=True)
     world = sim.Simulator(
         textures, seed, motion_noise=sim.DEFAULT_NOISE, motion_seed=seed, msaa=4
