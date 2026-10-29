@@ -76,28 +76,7 @@ def relative_pose(points_now: np.ndarray, points_ref: np.ndarray):
         return None
     a1, b1 = _rays(points_now)
     a2, b2 = _rays(points_ref)
-    threshold = (1.5 / FX) ** 2
-
-    def agree(theta: np.ndarray, phi: np.ndarray) -> np.ndarray:
-        # Planar motion: R = rotation by theta about the vertical, t = (sin phi, 0, cos phi).
-        # x_ref . (t x R x_now) = 0 reduces to the residual below; divide by its gradient
-        # (Sampson distance) so the threshold is in pixels.
-        psi = phi - theta
-        cphi, sphi = np.cos(phi)[:, None], np.sin(phi)[:, None]
-        cpsi, spsi = np.cos(psi)[:, None], np.sin(psi)[:, None]
-        residual = b1 * (sphi - a2 * cphi) + b2 * (a1 * cpsi - spsi)
-        scale = (b1 * cphi) ** 2 + (a1 * cpsi - spsi) ** 2 + (b2 * cpsi) ** 2
-        scale = scale + (sphi - a2 * cphi) ** 2
-        return residual**2 / np.maximum(scale, 1e-12) < threshold
-
-    grid = np.radians(np.arange(-180.0, 180.0, 3.0))
-    theta, phi = (g.ravel() for g in np.meshgrid(grid, grid, indexing="ij"))
-    best = int(np.argmax(agree(theta, phi).sum(1)))
-    step = np.radians(np.arange(-3.0, 3.01, 0.5))
-    theta, phi = (g.ravel() for g in np.meshgrid(theta[best] + step, phi[best] + step))
-    masks = agree(theta, phi)
-    best = int(np.argmax(masks.sum(1)))
-    theta, phi, inliers = float(theta[best]), float(phi[best]), masks[best]
+    theta, phi, inliers = planar_fit(points_now, points_ref)
 
     # t and -t satisfy the same constraint: keep the one that puts the points in front of
     # both cameras.
@@ -118,3 +97,34 @@ def relative_pose(points_now: np.ndarray, points_ref: np.ndarray):
     turn = (math.degrees(theta) + 180.0) % 360.0 - 180.0
     direction = math.degrees(math.atan2(-centre_x, centre_z))
     return turn, direction, int(inliers.sum())
+
+
+def planar_fit(points_now: np.ndarray, points_ref: np.ndarray, fit_px: float = 1.5):
+    """The floor-bound camera motion that most matches agree with: ``(theta, phi, inliers)``,
+    the turn and the direction of travel in radians (phi up to a half turn, see
+    relative_pose), and a boolean mask of the agreeing matches. Two numbers instead of a
+    general two-view fit's seven, so few wrong matches agree with it by chance."""
+    a1, b1 = _rays(points_now)
+    a2, b2 = _rays(points_ref)
+    threshold = (fit_px / FX) ** 2
+
+    def agree(theta: np.ndarray, phi: np.ndarray) -> np.ndarray:
+        # Planar motion: R = rotation by theta about the vertical, t = (sin phi, 0, cos phi).
+        # x_ref . (t x R x_now) = 0 reduces to the residual below; divide by its gradient
+        # (Sampson distance) so the threshold is in pixels.
+        psi = phi - theta
+        cphi, sphi = np.cos(phi)[:, None], np.sin(phi)[:, None]
+        cpsi, spsi = np.cos(psi)[:, None], np.sin(psi)[:, None]
+        residual = b1 * (sphi - a2 * cphi) + b2 * (a1 * cpsi - spsi)
+        scale = (b1 * cphi) ** 2 + (a1 * cpsi - spsi) ** 2 + (b2 * cpsi) ** 2
+        scale = scale + (sphi - a2 * cphi) ** 2
+        return residual**2 / np.maximum(scale, 1e-12) < threshold
+
+    grid = np.radians(np.arange(-180.0, 180.0, 3.0))
+    theta, phi = (g.ravel() for g in np.meshgrid(grid, grid, indexing="ij"))
+    best = int(np.argmax(agree(theta, phi).sum(1)))
+    step = np.radians(np.arange(-3.0, 3.01, 0.5))
+    theta, phi = (g.ravel() for g in np.meshgrid(theta[best] + step, phi[best] + step))
+    masks = agree(theta, phi)
+    best = int(np.argmax(masks.sum(1)))
+    return float(theta[best]), float(phi[best]), masks[best]

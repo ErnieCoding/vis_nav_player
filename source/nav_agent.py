@@ -31,7 +31,7 @@ from nav.follower import Follower, Leg
 from nav.homing import Facing, turn_ticks
 from nav.localizer import Localizer
 from nav.matching import Matcher
-from nav.place_map import PlaceMap, build_place_map, consistent_goals, map_file
+from nav.place_map import TWIN_PHOTOS, PlaceMap, build_place_map, consistent_goals, map_file
 from nav.place_recognition import RECOGNIZERS, make_recognizer
 from nav.planner import plan_path
 from nav.spots import load_or_build_spots
@@ -51,7 +51,7 @@ MAX_MEMBERS = 12  # spot photos tried per decision to recognize which way we fac
 STRAIGHT_SPOTS = 3  # this many one-photo spots ahead along one drive: a straight stretch
 LEG_COMMIT = 12  # keep a leg this many decisions at most, unless its next spot is reached
 BLOCKED_SHORTCUT_COST = 1000.0  # weight given to a shortcut we got stuck at (see stuck())
-BLAME_SPOTS = 4  # ...if it is within this many spots of us
+BLAME_SPOTS = 4  # ...if it is within this many spots of us (its twins too: TWIN_PHOTOS)
 
 HERE = (76, 209, 132)
 TOWARD = (108, 180, 255)
@@ -71,6 +71,8 @@ class NavAgent(Agent):
         self.recognizer.fit(self.map.photos)  # reloads the cached vocabulary: quick
         self.goal_nodes = consistent_goals(self.map.graph, self.map.goal_nodes)
         self.weights = {(a, b): w for a, b, w in self.map.graph.edges(data="weight")}
+        edges = self.map.graph.edges(data="kind")
+        self.shortcuts = [(a, b) for a, b, kind in edges if kind == "shortcut"]
         self.spots = load_or_build_spots(path, self.map.photos, self.map.graph, self.matcher)
         self.localizer = Localizer(self.map.graph, self.map.fingerprints)
         self.follower = Follower(self.matcher)
@@ -169,24 +171,48 @@ class NavAgent(Agent):
         self.status = (
             f"{self.spots_left} spots to go; face {self.leg.align.key}{way}: {self.follower.status}"
         )
+        if self.follower.spun_out and self.leg.shortcut and self.confidence >= MIN_CONFIDENCE:
+            # A full circle at a shortcut without recognizing the photo across it: from here
+            # that view does not exist, so the shortcut joins look-alikes (one wallpaper in two
+            # corridors). Give it up now rather than after STALL_DECISIONS, and re-plan.
+            self.give_up(*self.leg.shortcut)
+            self.leg, self.best_spots, self.stalled = None, None, 0
         return move
 
     def stuck(self) -> None:
         """No progress for a while. If the path takes a shortcut just ahead, that shortcut is
         the likely culprit: a wrong one joins two look-alike places a wall apart, and the
-        planner keeps sending us to it. Make it too expensive to use for the rest of this
-        attempt, so the path goes another way. Either way, back off and turn."""
+        planner keeps sending us to it. Give it up, so the path goes another way. Either
+        way, back off and turn."""
         spot = self.spots.spot
         spots_seen = 0
         for a, b in zip(self.path, self.path[1:], strict=False):
             if self.map.graph[a][b]["kind"] == "shortcut":
-                self.map.graph[a][b]["weight"] = BLOCKED_SHORTCUT_COST
-                self.blocked_shortcuts += 1
+                self.give_up(a, b)
                 break
             spots_seen += spot[a] != spot[b]
             if spots_seen > BLAME_SPOTS:
                 break
         self.follower.escape(Action.BACKWARD, STALL_TURN_TICKS, "no progress")
+
+    def give_up(self, a: int, b: int) -> None:
+        """Make shortcut a-b, and its twins, too expensive to use for the rest of this attempt.
+        Shortcuts come in bunches, one per photo of a spot that sees the look-alike: on the
+        challenge maze one wallpaper in two corridors made 11. Given up one at a time, the
+        planner just took the next twin, 40 decisions each."""
+        photos = self.map.photos
+
+        def near(u: int, v: int) -> bool:
+            same_drive = photos[u].route == photos[v].route
+            return same_drive and abs(photos[u].number - photos[v].number) <= TWIN_PHOTOS
+
+        for u, v in self.shortcuts:
+            if not ((near(u, a) and near(v, b)) or (near(u, b) and near(v, a))):
+                continue
+            edge = self.map.graph[u][v]
+            if edge["weight"] < BLOCKED_SHORTCUT_COST:
+                edge["weight"] = BLOCKED_SHORTCUT_COST
+                self.blocked_shortcuts += 1
 
     def keep_leg(self) -> bool:
         """Keep driving the current leg? The localizer often wobbles between neighbouring
@@ -228,6 +254,7 @@ class NavAgent(Agent):
             reverse = path[k + 1] < after
         leg = self._leg(after, reverse=reverse)
         leg.start_spot, leg.end_spot = here, spot[after]
+        leg.shortcut = (before, after)
         return leg, changes
 
     def straight_ahead(self, k: int) -> bool:
