@@ -24,6 +24,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import cli
+import networkx as nx
 import numpy as np
 from last_metre import LastMetre
 from nav.data import read_image
@@ -52,6 +53,11 @@ STRAIGHT_SPOTS = 3  # this many one-photo spots ahead along one drive: a straigh
 LEG_COMMIT = 12  # keep a leg this many decisions at most, unless its next spot is reached
 BLOCKED_SHORTCUT_COST = 1000.0  # weight given to a shortcut we got stuck at (see stuck())
 BLAME_SPOTS = 4  # ...if it is within this many spots of us (its twins too: TWIN_PHOTOS)
+JUMP_HOPS = 30  # a new estimate more than this many map hops from the last one is a jump...
+JUMP_TICKS_PER_HOP = 3  # ...allowing one more hop per this many ticks driven since then
+JUMP_CONFIRM = 3  # a jump is believed once this many localizations in a row agree on it...
+JUMP_INLIERS = 25  # ...and the camera matches its photo geometrically (this many inliers)
+JUMP_PATIENCE = 12  # this many localizations of unconfirmed jumps: pull the belief back
 
 HERE = (76, 209, 132)
 TOWARD = (108, 180, 255)
@@ -98,6 +104,11 @@ class NavAgent(Agent):
         self.best_spots: int | None = None  # fewest spots to the goal so far (since a stall)
         self.stalled = 0  # decisions since best_spots last improved
         self.blocked_shortcuts = 0  # shortcuts given up on this attempt
+        self.node_step = 0  # obs.step when self.node was last accepted
+        self.jump_to: int | None = None  # a far estimate waiting to be confirmed
+        self.jump_votes = 0  # localizations in a row that agreed with it
+        self.jumps_ignored = 0  # localizations whose far estimate was not believed
+        self.jumps_taken = 0
         self.status = ""  # what navigation is doing (for the window and the testbed log)
 
     def setup(self, info: SessionInfo) -> None:
@@ -130,7 +141,7 @@ class NavAgent(Agent):
                 self.localizer.predict(obs.step - self.last_step)  # ticks moved since then
             self.localizer.update(self.recognizer.describe(obs.image))
             self.last_step = obs.step
-        self.node, self.confidence = self.localizer.estimate()
+            self.take_estimate(obs)
 
         # 2. Which way to the goal?
         self.path = plan_path(self.map.graph, self.node, self.goal_nodes)
@@ -178,6 +189,48 @@ class NavAgent(Agent):
             self.give_up(*self.leg.shortcut)
             self.leg, self.best_spots, self.stalled = None, None, 0
         return move
+
+    def take_estimate(self, obs: Observation) -> None:
+        """Adopt the localizer's estimate, unless it jumped far from the last one. The robot
+        cannot cross the maze in a few ticks: a far jump is usually a look-alike winning for
+        a moment (on the challenge it jumped from 9 spots to the goal to 569 and back, and
+        each jump re-planned the route). Believe a jump only when it keeps winning and the
+        camera really matches its photo; if it keeps winning unconfirmed, pull the belief
+        back around the last accepted estimate."""
+        node, confidence = self.localizer.estimate()
+        if self.node is None or node == self.node or self.within_reach(node, obs.step):
+            self.node, self.confidence, self.node_step = node, confidence, obs.step
+            self.jump_to, self.jump_votes = None, 0
+            return
+        same = self.jump_to is not None and self.hops(self.jump_to, node, JUMP_HOPS) is not None
+        self.jump_votes = self.jump_votes + 1 if same else 1
+        self.jump_to = node
+        if self.jump_votes >= JUMP_CONFIRM and self.matches(obs.image, node):
+            self.node, self.confidence, self.node_step = node, confidence, obs.step
+            self.jump_to, self.jump_votes = None, 0
+            self.jumps_taken += 1
+            return
+        self.jumps_ignored += 1
+        self.confidence = min(self.confidence, confidence)
+        if self.jump_votes >= JUMP_PATIENCE:
+            reach = JUMP_HOPS + (obs.step - self.node_step) // JUMP_TICKS_PER_HOP
+            near = nx.single_source_shortest_path_length(self.map.graph, self.node, cutoff=reach)
+            self.localizer.reset(list(near))
+            self.jump_to, self.jump_votes = None, 0
+
+    def within_reach(self, node: int, step: int) -> bool:
+        reach = JUMP_HOPS + (step - self.node_step) // JUMP_TICKS_PER_HOP
+        return self.hops(self.node, node, reach) is not None
+
+    def hops(self, a: int, b: int, cutoff: int) -> int | None:
+        """Map hops from a to b, or None if more than ``cutoff``."""
+        near = nx.single_source_shortest_path_length(self.map.graph, a, cutoff=cutoff)
+        return near.get(b)
+
+    def matches(self, image: np.ndarray, node: int) -> bool:
+        now = self.matcher.features(image)
+        there = self.matcher.photo_features(self.map.photos[node])
+        return self.matcher.count_inliers(*self.matcher.match(now, there)) >= JUMP_INLIERS
 
     def stuck(self) -> None:
         """No progress for a while. If the path takes a shortcut just ahead, that shortcut is
@@ -351,7 +404,7 @@ class NavAgent(Agent):
     def hud(self) -> list[str]:
         lines = [
             f"mode: {self.mode}   handovers: {self.handovers}   "
-            f"shortcuts given up: {self.blocked_shortcuts}"
+            f"shortcuts given up: {self.blocked_shortcuts}   jumps ignored: {self.jumps_ignored}"
         ]
         if self.node is not None:
             photo = self.map.photos[self.node]
