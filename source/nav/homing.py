@@ -28,6 +28,9 @@ FACE_TOL_DEG = 2.5  # the finisher checks in once facing view 0 within this...
 SURE_EXPLAINED = 20  # ...and only on strong evidence: this many matches explained...
 SURE_SHARE = 0.5  # ...and this share of them (both only hold within a few cm of the goal)
 TURN_EXPLAINED = 12  # turning on weaker evidence is fine: the next look checks it
+UNSURE_LINEUPS = 2  # lined up this often on weak evidence: check in anyway. Measured at 9 cm
+#                     from the goal: weak lineups were 6-7 deg off view 0 (full points), but
+#                     waiting for a sure one ended in an out-of-patience check-in 47 deg off
 SEARCH_TICKS = 5  # one look-around turn when no goal view matches
 TICK_DEG = 3.44
 
@@ -37,10 +40,12 @@ class Facing:
         self.matcher = matcher or Matcher()
         self.views: list[Features] = []
         self.status = ""
+        self.unsure = 0  # weak lineups so far this attempt
 
     def start(self, info) -> None:
         """Once per attempt: describe the four goal views."""
         self.views = [self.matcher.features(view) for view in info.targets]
+        self.unsure = 0
 
     def turn_to_front(self, image: np.ndarray) -> tuple[float, int, int] | None:
         """Degrees to turn (+ = left) to face goal view 0, measured through whichever goal
@@ -70,7 +75,12 @@ class Facing:
             return Action.CHECKIN
         if abs(turn) <= FACE_TOL_DEG:
             # Lined up by a weak fit: probably not quite at the goal. Look a little to the
-            # side for a better view rather than check in on it.
+            # side for a better view rather than check in on it -- but finishing means
+            # checking in here anyway, so after a few weak lineups take one.
+            self.unsure += 1
+            if self.unsure >= UNSURE_LINEUPS:
+                self.status = f"finishing: lined up again ({explained}/{matches}): checking in"
+                return Action.CHECKIN
             self.status = f"finishing: lined up but unsure ({explained}/{matches}), looking"
             return (Action.LEFT, 2)
         self.status = f"finishing: turning {turn:+.1f} deg to face view 0 ({explained} matches)"
