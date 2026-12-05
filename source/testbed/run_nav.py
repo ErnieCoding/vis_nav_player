@@ -8,6 +8,7 @@ bias as well). One line per run, then a summary.
     uv run source/testbed/run_nav.py --mazes 3,7,11                 # nav_agent.py
     uv run source/testbed/run_nav.py --mazes 3 --runs 3 --log       # every step to results/
     uv run source/testbed/run_nav.py --mazes 555 --show             # watch it in the window
+    uv run source/testbed/run_nav.py --agent semi --size 41 --mazes 7 --show   # you check in
 
 Columns:
   outcome     checked in / out of steps / crashed (with the traceback above it)
@@ -46,6 +47,10 @@ def make_agent(kind: str, data_dir: Path, recognizer: str = "vlad"):
         from nav_agent import NavAgent
 
         return NavAgent(data_dir, recognizer)
+    if kind == "semi":
+        from semi_auto_agent import SemiAutoAgent
+
+        return SemiAutoAgent(data_dir, recognizer)
     from my_agent import MyAgent
 
     return MyAgent(data_dir, cache_dir=Path("cache") / data_dir.name / "baseline")
@@ -161,7 +166,7 @@ def run_once(
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    p.add_argument("--agent", choices=["nav", "baseline"], default="nav")
+    p.add_argument("--agent", choices=["nav", "semi", "baseline"], default="nav")
     p.add_argument("--mazes", default="3", help="maze seeds, comma-separated")
     p.add_argument("--size", type=int, default=21, help="cells per side: 21, 31 or 41")
     p.add_argument("--runs", type=int, default=1, help="attempts per maze (fresh motion noise)")
@@ -176,6 +181,8 @@ def main() -> None:
         help="fingerprints for --agent nav (the baseline always uses its own)",
     )
     args = p.parse_args()
+    if args.agent == "semi" and not args.show:
+        p.error("--agent semi hands the check-in to you: add --show for the window and keys")
 
     bias = tuple(float(v) for v in args.bias.split(",")) if args.bias else None
     viewer = None
