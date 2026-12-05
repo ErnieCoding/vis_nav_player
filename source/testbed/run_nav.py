@@ -39,7 +39,7 @@ from vis_nav_sdk.session import Camera, Limits, Observation, SessionInfo
 from vis_nav_sdk.telemetry import Telemetry
 from vis_nav_sdk.viewer import Viewer
 
-from testbed.tools import distance_m, make_world, parse_ints, record, rubric_points, server_like
+from testbed.tools import distance_m, textures, make_world, parse_ints, record, rubric_points, server_like
 
 
 def make_agent(kind: str, data_dir: Path, recognizer: str = "vlad"):
@@ -191,6 +191,9 @@ def main() -> None:
     bias = tuple(float(v) for v in args.bias.split(",")) if args.bias else None
     viewer = None
     if args.show:
+        # The texture pack first: on Linux, once pygame's window exists the simulator's GPU
+        # setup panics (EGL "BadAccess").
+        textures()
         viewer = Viewer(scale=2, title="vis-nav testbed")
         viewer.open()
     out = Path("results")
