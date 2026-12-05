@@ -25,6 +25,21 @@ import numpy as np
 from nav.data import Photo, read_image
 
 MIN_INLIERS = 25  # tune with source/testbed/check_map.py: enough to pass true pairs only
+FLOOR_MASK = False  # skip keypoints on the floor tiles (repeated pattern -> misleading matches)
+FLOOR_FROM_ROW = 110  # the floor only appears below about here (240-row frames; horizon ~120)
+
+
+def floor_mask(image: np.ndarray) -> np.ndarray:
+    """255 where SIFT may look, 0 on floor pixels: the floor is light grey or light blue,
+    and only in the lower part of the frame (so white or blue bits of walls higher up stay)."""
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    grey = (sat < 25) & (val > 190)
+    blue = (hue >= 95) & (hue <= 120) & (sat >= 40) & (sat <= 110) & (val > 170)
+    floor = grey | blue
+    floor[: FLOOR_FROM_ROW * image.shape[0] // 240] = False
+    floor = cv2.dilate(floor.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0  # also tile seams
+    return np.where(floor, 0, 255).astype(np.uint8)
 
 
 @dataclass
@@ -43,7 +58,8 @@ class Matcher:
     def features(self, image: np.ndarray) -> Features:
         """SIFT keypoints and descriptors of one BGR image."""
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        keypoints, descriptors = self.sift.detectAndCompute(gray, None)
+        mask = floor_mask(image) if FLOOR_MASK else None
+        keypoints, descriptors = self.sift.detectAndCompute(gray, mask)
         points = np.array([kp.pt for kp in keypoints], np.float32).reshape(-1, 2)
         return Features(points, descriptors)
 
