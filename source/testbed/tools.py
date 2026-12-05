@@ -39,19 +39,22 @@ def make_world(size: int, seed: int, motion_seed: int, bias=None) -> sim.Simulat
     )
 
 
-def eval_dir(size: int, seed: int) -> Path:
-    return Path("data") / f"eval-{size}-{seed}"
+def eval_dir(size: int, seed: int, every: int = 5) -> Path:
+    """``eval-`` for a photo every 5 ticks; ``tick-`` for one every tick, as the server hands
+    out (about 5x the photos: ~27k on a 41x41 maze, and a much longer map build)."""
+    prefix = {5: "eval", 1: "tick"}.get(every, f"every{every}")
+    return Path("data") / f"{prefix}-{size}-{seed}"
 
 
-def record(size: int, seed: int) -> Path:
+def record(size: int, seed: int, every: int = 5) -> Path:
     """``data/eval-<size>-<seed>/``: the exploration data a challenge on this maze would hand
     out, plus the answer key (``poses.json`` per route) and ``truth.json`` (start, goal,
     shortest route). Recorded once, in a few seconds; later calls return the folder."""
-    out = eval_dir(size, seed)
+    out = eval_dir(size, seed, every)
     if (out / "truth.json").exists():
         return out
     world = make_world(size, seed, motion_seed=seed)
-    summary = world.record(out, routes=3, seed=seed, capture_every=5, student_files=False)
+    summary = world.record(out, routes=3, seed=seed, capture_every=every, student_files=False)
     truth = {
         "size": size,
         "seed": seed,

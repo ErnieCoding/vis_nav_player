@@ -169,6 +169,10 @@ def main() -> None:
     p.add_argument("--agent", choices=["nav", "semi", "baseline"], default="nav")
     p.add_argument("--mazes", default="3", help="maze seeds, comma-separated")
     p.add_argument("--size", type=int, default=21, help="cells per side: 21, 31 or 41")
+    p.add_argument(
+        "--every", type=int, default=5,
+        help="exploration photo spacing in ticks: 5 (default, data/eval-*) or 1 like the server (data/tick-*)",
+    )
     p.add_argument("--runs", type=int, default=1, help="attempts per maze (fresh motion noise)")
     p.add_argument("--max-steps", type=int, default=10000, help="the step budget")
     p.add_argument("--bias", default=None, help="motion bias sigmas 'speed,turn,curve'")
@@ -198,7 +202,7 @@ def main() -> None:
     )
 
     for seed in parse_ints(args.mazes):
-        data_dir = record(args.size, seed)
+        data_dir = record(args.size, seed, args.every)
         answer = load_answer_key(data_dir)
         try:
             agent = make_agent(args.agent, data_dir, args.recognizer)
