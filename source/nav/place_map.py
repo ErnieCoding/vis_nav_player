@@ -24,17 +24,24 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import networkx as nx
 import numpy as np
 
 from nav.data import Photo, load_photos, split_goal_photo
+from nav.geometry import MIN_MATCHES, planar_fit, rotation_fit
 from nav.matching import MIN_INLIERS, Matcher
 from nav.place_recognition import most_similar
 
-import cv2
-
 ROUTE_WEIGHT = 1.0  # one route edge: about one photo apart (~5 ticks)
 SHORTCUT_WEIGHT = 1.5  # a shortcut joins two photos of the same spot seen from a bit apart
+SECOND_WALL = 7  # a shortcut's matches cover two walls if this many fit a second one
+TWIN_PHOTOS = 20  # shortcuts with both ends this close (photos along each drive) are twins:
+#                   they join the same two places
+JOIN_SHARE = 0.2  # keep a join (a bunch of twins) if at least this share of them see two walls.
+#                   Measured on mazes 31-3 and 31-20: removes all 3 wrong shortcuts, and 7 of
+#                   340 right ones (one route to the goal grew 9%). A real join seen along a
+#                   corridor has many one-wall views (one side only), so a majority is too strict
 
 
 @dataclass
@@ -149,6 +156,99 @@ def add_shortcut_edges(
     return count_added
 
 
+def second_wall(matcher: Matcher, a: Photo, b: Photo) -> bool:
+    """Do the matches between photos a and b cover more than one wall?
+
+    The maze reuses its wall pictures, and one picture seen in two places matches as well as
+    a real revisit: on the challenge maze a hexagon wallpaper in two corridors made 11
+    shortcuts, and the planner sent the robot through that wall. A place is the arrangement
+    of several walls, so ask for matches on a second one. Fit the camera's floor-bound motion
+    (planar_fit: few wrong matches agree with it by chance), then the best wall (a
+    homography), then the best wall among the matches in other image columns: walls stand
+    floor to top, so each column shows one wall, and a repeating wallpaper would otherwise
+    match itself a pattern repeat over and pass for a second wall.
+
+    Photos taken from the same spot differ by a turn alone, which moves every wall alike,
+    so a turn that explains MIN_INLIERS matches counts as a yes."""
+    points_a, points_b = matcher.match(matcher.photo_features(a), matcher.photo_features(b))
+    if len(points_a) < MIN_MATCHES:
+        return False
+    if rotation_fit(points_a, points_b)[1] >= MIN_INLIERS:
+        return True
+    _, _, agree = planar_fit(points_a, points_b)
+    points_a, points_b = points_a[agree], points_b[agree]
+    for wall in range(2):
+        if len(points_a) < 4:
+            return False
+        cv2.setRNGSeed(0)  # RANSAC: the same answer every time
+        _, on = cv2.findHomography(points_a, points_b, cv2.RANSAC, 3.0, maxIters=2000)
+        if on is None or not on.any():
+            return False
+        on = on.ravel() == 1
+        if wall == 1:
+            return int(on.sum()) >= SECOND_WALL
+        apart = np.ones(len(points_a), bool)
+        for points in (points_a, points_b):
+            first, last = points[on, 0].min() - 4.0, points[on, 0].max() + 4.0
+            apart &= (points[:, 0] < first) | (points[:, 0] > last)
+        points_a, points_b = points_a[apart], points_b[apart]
+    return False
+
+
+def twin_groups(photos: list[Photo], shortcuts: list[tuple[int, int]]) -> list[int]:
+    """Which join each shortcut belongs to: twins (both ends within TWIN_PHOTOS along the
+    same drives), and twins of twins, share a group number."""
+    parent = list(range(len(shortcuts)))
+
+    def root(k: int) -> int:
+        while parent[k] != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+
+    def end(n: int) -> tuple[int, int]:
+        return photos[n].route, photos[n].number
+
+    ends = [tuple(sorted((end(i), end(j)))) for i, j in shortcuts]
+    buckets: dict[tuple[int, int, int, int], list[int]] = {}
+    for k, ((r1, n1), (r2, n2)) in enumerate(ends):
+        buckets.setdefault((r1, n1 // TWIN_PHOTOS, r2, n2 // TWIN_PHOTOS), []).append(k)
+
+    def near(p: tuple[int, int], q: tuple[int, int]) -> bool:
+        return p[0] == q[0] and abs(p[1] - q[1]) <= TWIN_PHOTOS
+
+    for k, (p, q) in enumerate(ends):
+        for dp in (-1, 0, 1):
+            for dq in (-1, 0, 1):
+                key = (p[0], p[1] // TWIN_PHOTOS + dp, q[0], q[1] // TWIN_PHOTOS + dq)
+                for other in buckets.get(key, []):
+                    p2, q2 = ends[other]
+                    if (near(p, p2) and near(q, q2)) or (near(p, q2) and near(q, p2)):
+                        parent[root(k)] = root(other)
+    return [root(k) for k in range(len(shortcuts))]
+
+
+def prune_shortcuts(graph: nx.Graph, photos: list[Photo], matcher: Matcher) -> int:
+    """Remove the joins (bunches of twin shortcuts) whose matches cover a single wall, all or
+    nearly all (see second_wall and JOIN_SHARE). Judged per join, because real joins have
+    one-wall members too. Returns how many shortcuts were removed."""
+    shortcuts = [(i, j) for i, j, kind in graph.edges(data="kind") if kind == "shortcut"]
+    walls = []
+    for k, (i, j) in enumerate(shortcuts):
+        walls.append(second_wall(matcher, photos[i], photos[j]))
+        if k % 500 == 0:
+            print(f"prune: checked {k} of {len(shortcuts)} shortcuts")
+    votes: dict[int, list[bool]] = {}
+    groups = twin_groups(photos, shortcuts)
+    for group, two_walls in zip(groups, walls, strict=True):
+        votes.setdefault(group, []).append(two_walls)
+    weak = {group for group, v in votes.items() if np.mean(v) < JOIN_SHARE}
+    removed = [edge for edge, group in zip(shortcuts, groups, strict=True) if group in weak]
+    graph.remove_edges_from(removed)
+    print(f"prune: removed {len(weak)} of {len(votes)} joins ({len(removed)} shortcuts)")
+    return len(removed)
+
+
 def find_goal(
     goal_views: list[np.ndarray],
     photos: list[Photo],
@@ -219,6 +319,7 @@ def build_place_map(data_dir: Path, recognizer, matcher: Matcher, every: int = 1
     print(f"route edges: {graph.number_of_edges()}")
     added = add_shortcut_edges(graph, photos, fingerprints, matcher)
     print(f"shortcut edges: {added} ({time.perf_counter() - t0:.0f} s)")
+    prune_shortcuts(graph, photos, matcher)
     pieces = nx.number_connected_components(graph)
     print(f"the map is in {pieces} piece(s){'' if pieces == 1 else ': some routes never join'}")
 

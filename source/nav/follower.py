@@ -66,6 +66,7 @@ class Leg:
     straight: bool = False  # a straight stretch of the recorded drive lies ahead: longer bursts
     start_spot: int = -1  # the spot this leg leaves...
     end_spot: int = -1  # ...and the one it heads for (nav_agent keeps the leg until there)
+    shortcut: tuple[int, int] | None = None  # the shortcut edge this leg crosses, if any
 
 
 class Follower:
@@ -85,9 +86,11 @@ class Follower:
         self.last_drive = Action.FORWARD  # the last move's action
         self.status = ""  # why the last move was chosen (for the window and the testbed log)
         self.escape_reason = ""
+        self.spun_out = False  # did the last move end a circle of turning without a match?
 
     def next_move(self, image: np.ndarray, leg: Leg) -> tuple[Action, int]:
         """One move along ``leg``: ``(action, ticks)``."""
+        self.spun_out = False
         if self._blocked(image):
             back = Action.BACKWARD if self.last_drive == Action.FORWARD else Action.FORWARD
             self.escape(back, ESCAPE_TICKS, "blocked by a wall")
@@ -104,7 +107,7 @@ class Follower:
                     # A circle's worth of turning without driving: nothing here is recognized
                     # (or it keeps slipping away). Drive to get a new view; a wall in the way
                     # is caught next step.
-                    self.turn_ticks, self.searching = 0, False
+                    self.turn_ticks, self.searching, self.spun_out = 0, False, True
                     move = (Action.FORWARD, FORWARD_TICKS)
                     self.status = "spin limit: drive for a new view"
             self.check_wall = move[0] in (Action.FORWARD, Action.BACKWARD) and move[1] >= 3
