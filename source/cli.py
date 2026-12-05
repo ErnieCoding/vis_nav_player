@@ -143,5 +143,6 @@ def record_exploration_data(seed: int, dest: str | Path = "data") -> Path:
         textures, seed, motion_noise=sim.DEFAULT_NOISE, motion_seed=seed, msaa=4
     )  # msaa=4: anti-aliased like the server's frames, so photos match live frames
     summary = world.record(path, routes=3, seed=seed, capture_every=5)
+    (path / "ticks_per_photo.txt").write_text("5\n")  # nav.data.capture_every reads it
     print(f"exploration data: {path} ({summary['frames']} frames on {summary['routes']} routes)")
     return path

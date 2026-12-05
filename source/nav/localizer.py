@@ -19,20 +19,40 @@ from __future__ import annotations
 
 import networkx as nx
 import numpy as np
+from scipy import sparse
+
+from nav.data import REFERENCE_SPACING, per_photo
 
 STAY = 0.35  # predict: fraction of a node's belief that stays put per photo-length of motion
-TICKS_PER_PHOTO = 5  # recorded photos are about this many ticks apart
 TEMPERATURE = 0.02  # update: smaller = trust each single frame more.
 # VLAD similarities are small (best matches ~0.05-0.15);
 # DINOv2's are larger, so retune it after switching.
 
 
 class Localizer:
-    def __init__(self, graph: nx.Graph, fingerprints: np.ndarray) -> None:
+    def __init__(
+        self, graph: nx.Graph, fingerprints: np.ndarray, ticks_per_photo: int = REFERENCE_SPACING
+    ) -> None:
         self.fingerprints = fingerprints
         self.n = len(fingerprints)
+        self.ticks_per_photo = ticks_per_photo  # one round of spreading per this many ticks
+        # estimate(): belief within this many hops of the best node counts as "there"
+        # (one hop at REFERENCE_SPACING: the same distance driven on any spacing)
+        self.near_hops = per_photo(1, ticks_per_photo)
         # neighbours[i]: the nodes joined to node i by an edge. Handy for predict().
         self.neighbours = [list(graph.neighbors(i)) for i in range(self.n)]
+        # One round of predict() as a matrix: node j keeps STAY of its belief and shares the
+        # rest equally among its neighbours (a node without neighbours keeps all of it).
+        rows, cols, vals = [], [], []
+        for j, nbrs in enumerate(self.neighbours):
+            if not nbrs:
+                rows.append(j), cols.append(j), vals.append(1.0)
+                continue
+            rows.append(j), cols.append(j), vals.append(STAY)
+            share = (1 - STAY) / len(nbrs)
+            for k in nbrs:
+                rows.append(k), cols.append(j), vals.append(share)
+        self.spread = sparse.csr_matrix((vals, (rows, cols)), shape=(self.n, self.n))
         self.belief = np.full(self.n, 1.0 / self.n)
 
     def reset(self, start_nodes: list[int] | None = None) -> None:
@@ -52,22 +72,10 @@ class Localizer:
         if ticks <= 0:
             return
 
-        num_rounds = max(1, round(ticks / TICKS_PER_PHOTO))
+        num_rounds = max(1, round(ticks / self.ticks_per_photo))
 
-        for _ in range(num_rounds):  # over rounds
-            new_belief = np.zeros_like(self.belief)
-
-            for j in range(len(new_belief)):  # over photos
-                num_neighbors = len(self.neighbours[j])
-                if num_neighbors > 0:  # if photo has neighbors, otherwise belief stays as is
-                    new_belief[j] += STAY * self.belief[j]
-                    shared_belief = (1 - STAY) * self.belief[j] / num_neighbors
-                    for k in self.neighbours[j]:
-                        new_belief[k] += shared_belief
-                else:
-                    new_belief[j] += self.belief[j]
-
-            self.belief = new_belief
+        for _ in range(num_rounds):  # one round per photo-length driven
+            self.belief = self.spread @ self.belief
 
     def update(self, fingerprint: np.ndarray) -> None:
         """We see a new frame (here, its fingerprint): reweight the belief."""
@@ -81,7 +89,7 @@ class Localizer:
         likelihood = np.exp((similarity - similarity.max()) / TEMPERATURE)
 
         self.belief = self.belief * likelihood + 1e-12
-        self.belief = self.belief / sum(self.belief)
+        self.belief = self.belief / self.belief.sum()
 
     def estimate(self) -> tuple[int, float]:
         """``(best node, confidence)``: where we most likely are, and how sure we are (0..1)."""
@@ -92,6 +100,10 @@ class Localizer:
         #   places: we are lost, so do not hand over to the last metre.
         best_node = int(np.argmax(self.belief))  # photo with the highest belief
 
-        confidence = self.belief[best_node] + self.belief[self.neighbours[best_node]].sum()
+        near, frontier = {best_node}, [best_node]
+        for _ in range(self.near_hops):
+            frontier = [k for j in frontier for k in self.neighbours[j] if k not in near]
+            near.update(frontier)
+        confidence = float(self.belief[list(near)].sum())
 
         return best_node, confidence

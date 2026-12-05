@@ -28,15 +28,22 @@ import cv2
 import networkx as nx
 import numpy as np
 
-from nav.data import Photo, load_photos, split_goal_photo
+from nav.data import (
+    REFERENCE_SPACING,
+    Photo,
+    capture_every,
+    load_photos,
+    per_photo,
+    split_goal_photo,
+)
 from nav.geometry import MIN_MATCHES, planar_fit, rotation_fit
 from nav.matching import MIN_INLIERS, Matcher
 from nav.place_recognition import most_similar
 
-ROUTE_WEIGHT = 1.0  # one route edge: about one photo apart (~5 ticks)
+ROUTE_WEIGHT = 1.0  # one route edge between photos REFERENCE_SPACING (5) ticks apart; scaled
 SHORTCUT_WEIGHT = 1.5  # a shortcut joins two photos of the same spot seen from a bit apart
 SECOND_WALL = 7  # a shortcut's matches cover two walls if this many fit a second one
-TWIN_PHOTOS = 20  # shortcuts with both ends this close (photos along each drive) are twins:
+TWIN_TICKS = 100  # shortcuts with both ends this close (ticks along each drive) are twins:
 #                   they join the same two places
 JOIN_SHARE = 0.2  # keep a join (a bunch of twins) if at least this share of them see two walls.
 #                   Measured on mazes 31-3 and 31-20: removes all 3 wrong shortcuts, and 7 of
@@ -50,6 +57,12 @@ class PlaceMap:
     fingerprints: np.ndarray  # (N, D): fingerprints[i] is photos[i]'s fingerprint
     graph: nx.Graph  # nodes 0..N-1; edges have "kind" ("route"/"shortcut") and "weight"
     goal_nodes: list[int]  # photos taken at or right next to the goal, best first
+    every: int = 1  # build_map --every: one recorded photo in this many is a node (old maps: 1)
+
+    @property
+    def ticks_per_photo(self) -> int:
+        """Ticks between neighbouring photos of a drive in this map."""
+        return capture_every(self.photos[0].path.parent.parent) * self.every
 
     def save(self, path: Path) -> None:
         path = Path(path)
@@ -70,11 +83,17 @@ def map_file(data_dir: Path, recognizer: str = "vlad") -> Path:
     return Path("cache") / Path(data_dir).name / name
 
 
-def add_route_edges(graph: nx.Graph, photos: list[Photo]) -> None:
+def route_weight(ticks_per_photo: int) -> float:
+    """A route edge's weight: ROUTE_WEIGHT per REFERENCE_SPACING ticks driven, so routes and
+    shortcuts (SHORTCUT_WEIGHT, one place) compare the same on any photo spacing."""
+    return ROUTE_WEIGHT * ticks_per_photo / REFERENCE_SPACING
+
+
+def add_route_edges(graph: nx.Graph, photos: list[Photo], weight: float = ROUTE_WEIGHT) -> None:
     """Join each photo to the next photo of the same recorded drive."""
     for i in range(len(photos) - 1):
         if photos[i].route == photos[i + 1].route:
-            graph.add_edge(i, i + 1, kind="route", weight=ROUTE_WEIGHT)
+            graph.add_edge(i, i + 1, kind="route", weight=weight)
 
 
 def add_shortcut_edges(
@@ -196,7 +215,7 @@ def second_wall(matcher: Matcher, a: Photo, b: Photo) -> bool:
 
 
 def twin_groups(photos: list[Photo], shortcuts: list[tuple[int, int]]) -> list[int]:
-    """Which join each shortcut belongs to: twins (both ends within TWIN_PHOTOS along the
+    """Which join each shortcut belongs to: twins (both ends within TWIN_TICKS along the
     same drives), and twins of twins, share a group number."""
     parent = list(range(len(shortcuts)))
 
@@ -207,20 +226,20 @@ def twin_groups(photos: list[Photo], shortcuts: list[tuple[int, int]]) -> list[i
         return k
 
     def end(n: int) -> tuple[int, int]:
-        return photos[n].route, photos[n].number
+        return photos[n].route, photos[n].tick
 
     ends = [tuple(sorted((end(i), end(j)))) for i, j in shortcuts]
     buckets: dict[tuple[int, int, int, int], list[int]] = {}
     for k, ((r1, n1), (r2, n2)) in enumerate(ends):
-        buckets.setdefault((r1, n1 // TWIN_PHOTOS, r2, n2 // TWIN_PHOTOS), []).append(k)
+        buckets.setdefault((r1, n1 // TWIN_TICKS, r2, n2 // TWIN_TICKS), []).append(k)
 
     def near(p: tuple[int, int], q: tuple[int, int]) -> bool:
-        return p[0] == q[0] and abs(p[1] - q[1]) <= TWIN_PHOTOS
+        return p[0] == q[0] and abs(p[1] - q[1]) <= TWIN_TICKS
 
     for k, (p, q) in enumerate(ends):
         for dp in (-1, 0, 1):
             for dq in (-1, 0, 1):
-                key = (p[0], p[1] // TWIN_PHOTOS + dp, q[0], q[1] // TWIN_PHOTOS + dq)
+                key = (p[0], p[1] // TWIN_TICKS + dp, q[0], q[1] // TWIN_TICKS + dq)
                 for other in buckets.get(key, []):
                     p2, q2 = ends[other]
                     if (near(p, p2) and near(q, q2)) or (near(p, q2) and near(q, p2)):
@@ -257,6 +276,7 @@ def find_goal(
     matcher: Matcher,
     graph: nx.Graph,
     keep: int = 3,
+    ticks_per_photo: int = REFERENCE_SPACING,
 ) -> list[int]:
     """The node numbers of the photos taken at (or right next to) the goal, best first.
     ``goal_views`` are the four goal photos: front, left, back, right."""
@@ -285,16 +305,18 @@ def find_goal(
 
     # Graph check
     def has_support(j: int) -> bool:
-        near = nx.single_source_shortest_path_length(graph, j, cutoff=2)
+        hops = per_photo(2, ticks_per_photo)
+        near = nx.single_source_shortest_path_length(graph, j, cutoff=hops)
         return any(n != j and n in score for n in near)
 
     supported = [j for j in score if has_support(j)] or list(score)
 
     supported.sort(key=score.get, reverse=True)
-    return consistent_goals(graph, supported)[:keep]
+    return consistent_goals(graph, supported, per_photo(12, ticks_per_photo))[:keep]
 
 
 def consistent_goals(graph: nx.Graph, goal_nodes: list[int], max_hops: int = 12) -> list[int]:
+    # max_hops: 12 at REFERENCE_SPACING; callers pass per_photo(12, map.ticks_per_photo)
     """The goal photos close (in the map) to the best-ranked one. All goal photos show one
     spot, so a well-matched photo far from the best is a look-alike elsewhere; keeping it
     would let the planner head for the wrong place when that one happens to be nearer."""
@@ -315,17 +337,23 @@ def build_place_map(data_dir: Path, recognizer, matcher: Matcher, every: int = 1
 
     graph = nx.Graph()
     graph.add_nodes_from(range(len(photos)))
-    add_route_edges(graph, photos)
+    spacing = capture_every(data_dir) * every
+    print(f"{spacing} tick(s) between neighbouring photos")
+    add_route_edges(graph, photos, route_weight(spacing))
     print(f"route edges: {graph.number_of_edges()}")
-    added = add_shortcut_edges(graph, photos, fingerprints, matcher)
+    added = add_shortcut_edges(
+        graph, photos, fingerprints, matcher,
+        min_gap=per_photo(30, spacing), step=per_photo(8, spacing),
+    )
     print(f"shortcut edges: {added} ({time.perf_counter() - t0:.0f} s)")
     prune_shortcuts(graph, photos, matcher)
     pieces = nx.number_connected_components(graph)
     print(f"the map is in {pieces} piece(s){'' if pieces == 1 else ': some routes never join'}")
 
     goal_nodes = find_goal(
-        split_goal_photo(data_dir), photos, fingerprints, recognizer, matcher, graph
+        split_goal_photo(data_dir), photos, fingerprints, recognizer, matcher, graph,
+        ticks_per_photo=spacing,
     )
     print(f"goal photos: {[photos[n].key for n in goal_nodes]}")
     print(f"built in {time.perf_counter() - t0:.0f} s")
-    return PlaceMap(photos, fingerprints, graph, goal_nodes)
+    return PlaceMap(photos, fingerprints, graph, goal_nodes, every)

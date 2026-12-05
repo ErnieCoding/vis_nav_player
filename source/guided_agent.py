@@ -29,14 +29,13 @@ from pathlib import Path
 import cli
 import cv2
 import numpy as np
-from nav.data import read_image
+from nav.data import REFERENCE_SPACING, read_image
 from nav.follower import ALIGNED_DEG, ARC_DEG, GOOD_EXPLAINED, TICK_DEG
 from nav.geometry import relative_pose
 from nav.homing import TURN_EXPLAINED
-from nav.localizer import TICKS_PER_PHOTO
 from nav.place_recognition import RECOGNIZERS
 from nav.planner import plan_path
-from nav_agent import HANDOVER_SPOTS, MIN_CONFIDENCE, NavAgent
+from nav_agent import MIN_CONFIDENCE, NavAgent
 from vis_nav_sdk import WAIT, Action, Observation, SessionInfo, run
 
 KEYMAP = {
@@ -47,10 +46,10 @@ KEYMAP = {
 }
 CONFIRM_S = 2.0  # check-in and quit need a second press within this many seconds
 LOCALIZE_TICKS = 4  # driving: localize every this many ticks (nav_agent decides every 4-5)
-LOOSEN_TICKS = 6 * TICKS_PER_PHOTO  # X on a recorded drive: spread the belief this far
+LOOSEN_TICKS = 30  # X on a recorded drive: spread the belief as far as this many ticks
 FACE_DEG = 5.0  # at the goal: "facing it" within this many degrees of the front view
 NOTE_S = 4.0  # one-off messages ("shortcut given up") stay up this long
-SPOT_M = 0.10  # driving straight, the explorer's photos are about this far apart
+SPOT_M = 0.10  # driving straight, photos REFERENCE_SPACING ticks apart are this far apart
 ROUTE_TURN_DEG = 20.0  # route directions: turns smaller than this are part of a straight run
 ROUTE_STEPS = 4  # route directions shown
 BLOCKED_DIFF = 2.0  # a 1-tick drive that changed the mean pixel by less than this hit a wall
@@ -92,6 +91,10 @@ class Hint:
 
 
 class GuidedAgent(NavAgent):
+    def _scale_to_spacing(self, ticks_per_photo: int) -> None:
+        super()._scale_to_spacing(ticks_per_photo)
+        self.spot_m = SPOT_M * ticks_per_photo / REFERENCE_SPACING  # metres per straight spot
+
     def __init__(self, data_dir: Path, recognizer: str = "vlad") -> None:
         super().__init__(data_dir, recognizer)
         self._photos: dict[str, np.ndarray] = {}
@@ -241,7 +244,7 @@ class GuidedAgent(NavAgent):
                 "NO ROUTE FROM HERE",
                 ["drive to a distinctive spot and stop,", "or press X to re-check where we are"],
             )
-        if self.spots_left <= HANDOVER_SPOTS:
+        if self.spots_left <= self.handover_spots:
             return self.goal_hint(image)
         leg = self.leg
         target = self.photo(leg.align)
@@ -404,7 +407,7 @@ class GuidedAgent(NavAgent):
 
         def flush() -> None:
             if run and len(steps) < ROUTE_STEPS:
-                steps.append(f"{'back' if way < 0 else 'fwd'} {run * SPOT_M:.1f} m")
+                steps.append(f"{'back' if way < 0 else 'fwd'} {run * self.spot_m:.1f} m")
 
         for a, b in zip(path, path[1:], strict=False):
             if spot[a] == spot[b]:
@@ -428,7 +431,7 @@ class GuidedAgent(NavAgent):
             if run and d != way:
                 flush()
                 run = 0
-            way, run, metres, enter = d, run + 1, metres + SPOT_M, b
+            way, run, metres, enter = d, run + 1, metres + self.spot_m, b
         flush()
         self._route = (key, steps, metres)
         return steps, metres

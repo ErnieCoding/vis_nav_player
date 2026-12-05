@@ -9,6 +9,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import vis_nav_sim as sim
+from nav.data import SPACING_FILE
 
 SAME_SPOT_M = 0.4  # two photos show "the same spot" if taken this close...
 SAME_SPOT_DEG = 30.0  # ...and facing within this many degrees of each other
@@ -55,6 +56,7 @@ def record(size: int, seed: int, every: int = 5) -> Path:
         return out
     world = make_world(size, seed, motion_seed=seed)
     summary = world.record(out, routes=3, seed=seed, capture_every=every, student_files=False)
+    (out / SPACING_FILE).write_text(f"{every}\n")  # nav/ reads it: capture_every()
     truth = {
         "size": size,
         "seed": seed,

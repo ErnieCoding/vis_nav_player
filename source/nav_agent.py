@@ -27,12 +27,19 @@ import cli
 import networkx as nx
 import numpy as np
 from last_metre import LastMetre
-from nav.data import read_image
+from nav.data import REFERENCE_SPACING, per_photo, read_image
 from nav.follower import Follower, Leg
 from nav.homing import Facing, turn_ticks
 from nav.localizer import Localizer
 from nav.matching import Matcher
-from nav.place_map import TWIN_PHOTOS, PlaceMap, build_place_map, consistent_goals, map_file
+from nav.place_map import (
+    TWIN_TICKS,
+    PlaceMap,
+    build_place_map,
+    consistent_goals,
+    map_file,
+    route_weight,
+)
 from nav.place_recognition import RECOGNIZERS, make_recognizer
 from nav.planner import plan_path
 from nav.spots import load_or_build_spots
@@ -52,12 +59,14 @@ MAX_MEMBERS = 12  # spot photos tried per decision to recognize which way we fac
 STRAIGHT_SPOTS = 3  # this many one-photo spots ahead along one drive: a straight stretch
 LEG_COMMIT = 12  # keep a leg this many decisions at most, unless its next spot is reached
 BLOCKED_SHORTCUT_COST = 1000.0  # weight given to a shortcut we got stuck at (see stuck())
-BLAME_SPOTS = 4  # ...if it is within this many spots of us (its twins too: TWIN_PHOTOS)
+BLAME_SPOTS = 4  # ...if it is within this many spots of us (its twins too: TWIN_TICKS)
 JUMP_HOPS = 30  # a new estimate more than this many map hops from the last one is a jump...
 JUMP_TICKS_PER_HOP = 3  # ...allowing one more hop per this many ticks driven since then
 JUMP_CONFIRM = 3  # a jump is believed once this many localizations in a row agree on it...
 JUMP_INLIERS = 25  # ...and the camera matches its photo geometrically (this many inliers)
 JUMP_PATIENCE = 12  # this many localizations of unconfirmed jumps: pull the belief back
+# Counts of spots, photos and hops above are for photos REFERENCE_SPACING (5) ticks apart;
+# NavAgent scales them to its map's spacing (self.handover_spots, self.jump_hops, ...).
 
 HERE = (76, 209, 132)
 TOWARD = (108, 180, 255)
@@ -75,16 +84,37 @@ class NavAgent(Agent):
             self.map = build_place_map(data_dir, self.recognizer, self.matcher)
             self.map.save(path)
         self.recognizer.fit(self.map.photos)  # reloads the cached vocabulary: quick
-        self.goal_nodes = consistent_goals(self.map.graph, self.map.goal_nodes)
+        self._scale_to_spacing(self.map.ticks_per_photo)
+        self.goal_nodes = consistent_goals(
+            self.map.graph, self.map.goal_nodes, per_photo(12, self.ticks_per_photo)
+        )
         self.weights = {(a, b): w for a, b, w in self.map.graph.edges(data="weight")}
         edges = self.map.graph.edges(data="kind")
         self.shortcuts = [(a, b) for a, b, kind in edges if kind == "shortcut"]
         self.spots = load_or_build_spots(path, self.map.photos, self.map.graph, self.matcher)
-        self.localizer = Localizer(self.map.graph, self.map.fingerprints)
+        self.localizer = Localizer(self.map.graph, self.map.fingerprints, self.ticks_per_photo)
         self.follower = Follower(self.matcher)
         self.lm = LastMetre()
         self.facing = Facing(self.matcher)
         self._reset_run()
+
+    def _scale_to_spacing(self, ticks_per_photo: int) -> None:
+        """The settings that count photos, spots or map hops, for this map's photo spacing
+        (unchanged at REFERENCE_SPACING), and route edges weighted by the ticks they span
+        (maps built before route_weight() existed have 1.0 whatever their spacing)."""
+        self.ticks_per_photo = ticks_per_photo
+        self.handover_spots = per_photo(HANDOVER_SPOTS, ticks_per_photo)
+        self.straight_spots = per_photo(STRAIGHT_SPOTS, ticks_per_photo)
+        self.blame_spots = per_photo(BLAME_SPOTS, ticks_per_photo)
+        self.jump_hops = per_photo(JUMP_HOPS, ticks_per_photo)
+        self.jump_ticks_per_hop = JUMP_TICKS_PER_HOP * ticks_per_photo / REFERENCE_SPACING
+        # MAX_MEMBERS spot photos covering the same range of headings: every member_stride-th
+        self.member_stride = per_photo(1, ticks_per_photo)
+        weight = route_weight(ticks_per_photo)
+        for a, b, kind in self.map.graph.edges(data="kind"):
+            if kind == "route":
+                self.map.graph[a][b]["weight"] = weight
+        print(f"map: {len(self.map.photos)} photos, {ticks_per_photo} tick(s) apart")
 
     def _reset_run(self) -> None:
         self.mode = "navigate"
@@ -156,7 +186,7 @@ class NavAgent(Agent):
         # 3. Close enough for the last metre? If it has given up twice, or will not take
         # over at the goal spot, finish alone: face view 0 and check in here.
         self.at_goal = self.at_goal + 1 if self.spots_left == 0 else 0
-        if self.spots_left <= HANDOVER_SPOTS and (
+        if self.spots_left <= self.handover_spots and (
             self.lm_failures >= LM_TRIES or self.at_goal >= WAIT_AT_GOAL
         ):
             self.mode = "finish"
@@ -202,7 +232,9 @@ class NavAgent(Agent):
             self.node, self.confidence, self.node_step = node, confidence, obs.step
             self.jump_to, self.jump_votes = None, 0
             return
-        same = self.jump_to is not None and self.hops(self.jump_to, node, JUMP_HOPS) is not None
+        same = (
+            self.jump_to is not None and self.hops(self.jump_to, node, self.jump_hops) is not None
+        )
         self.jump_votes = self.jump_votes + 1 if same else 1
         self.jump_to = node
         if self.jump_votes >= JUMP_CONFIRM and self.matches(obs.image, node):
@@ -213,13 +245,13 @@ class NavAgent(Agent):
         self.jumps_ignored += 1
         self.confidence = min(self.confidence, confidence)
         if self.jump_votes >= JUMP_PATIENCE:
-            reach = JUMP_HOPS + (obs.step - self.node_step) // JUMP_TICKS_PER_HOP
+            reach = self.jump_hops + int((obs.step - self.node_step) / self.jump_ticks_per_hop)
             near = nx.single_source_shortest_path_length(self.map.graph, self.node, cutoff=reach)
             self.localizer.reset(list(near))
             self.jump_to, self.jump_votes = None, 0
 
     def within_reach(self, node: int, step: int) -> bool:
-        reach = JUMP_HOPS + (step - self.node_step) // JUMP_TICKS_PER_HOP
+        reach = self.jump_hops + int((step - self.node_step) / self.jump_ticks_per_hop)
         return self.hops(self.node, node, reach) is not None
 
     def hops(self, a: int, b: int, cutoff: int) -> int | None:
@@ -244,7 +276,7 @@ class NavAgent(Agent):
                 self.give_up(a, b)
                 break
             spots_seen += spot[a] != spot[b]
-            if spots_seen > BLAME_SPOTS:
+            if spots_seen > self.blame_spots:
                 break
         self.follower.escape(Action.BACKWARD, STALL_TURN_TICKS, "no progress")
 
@@ -257,7 +289,7 @@ class NavAgent(Agent):
 
         def near(u: int, v: int) -> bool:
             same_drive = photos[u].route == photos[v].route
-            return same_drive and abs(photos[u].number - photos[v].number) <= TWIN_PHOTOS
+            return same_drive and abs(photos[u].tick - photos[v].tick) <= TWIN_TICKS
 
         for u, v in self.shortcuts:
             if not ((near(u, a) and near(v, b)) or (near(u, b) and near(v, a))):
@@ -317,13 +349,15 @@ class NavAgent(Agent):
         path, spots = self.path, self.spots
         step = path[k] - path[k - 1]  # +1 forward along the drive, -1 backward
         for a, b in zip(
-            path[k - 1 : k - 1 + STRAIGHT_SPOTS], path[k : k + STRAIGHT_SPOTS], strict=False
+            path[k - 1 : k - 1 + self.straight_spots],
+            path[k : k + self.straight_spots],
+            strict=False,
         ):
             if b - a != step or self.map.graph[a][b]["kind"] != "route":
                 return False
             if len(spots.members[spots.spot[b]]) > 1:
                 return False
-        return k + STRAIGHT_SPOTS <= len(path)
+        return k + self.straight_spots <= len(path)
 
     def _leg(self, align: int, reverse: bool, drive: bool = True) -> Leg:
         """Line up with photo ``align``. If it is from the spot we are at, recognize any of the
@@ -331,7 +365,7 @@ class NavAgent(Agent):
         if self.spots.spot[align] == self.spots.spot[self.node]:
             members = self.spots.members[self.spots.spot[align]]
             members = sorted(members, key=lambda m: abs(self.spots.turn_between(m, align)))
-            members = members[:MAX_MEMBERS]
+            members = members[:: self.member_stride][:MAX_MEMBERS]
         else:
             members = [align]
         return Leg(
@@ -348,7 +382,7 @@ class NavAgent(Agent):
         come first; wants_control runs SIFT on the frame. Tune HANDOVER_SPOTS with
         source/testbed/run_nav.py: its "handover" column is the true distance to the goal at
         the handover, which the last metre wants under ~0.5 m."""
-        if self.spots_left > HANDOVER_SPOTS:
+        if self.spots_left > self.handover_spots:
             return False
         if self.confidence < MIN_CONFIDENCE:
             return False

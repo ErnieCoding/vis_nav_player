@@ -5,7 +5,7 @@ A challenge hands out a folder like this (``--local`` and the testbed record the
     data/<id>/
       target.jpg            the four goal photos side by side: front, left, back, right
       traj_0/               route 0: one recorded drive through the maze
-        0.jpg 1.jpg ...     photos, 320x240, one every 5 ticks
+        0.jpg 1.jpg ...     photos, 320x240, one every tick (the server; see capture_every)
         data_info.json      [{"step": 0, "image": "0.jpg", "action": ["LEFT"]}, ...]
         poses.json          ONLY in testbed recordings: where each photo was really taken
       traj_1/ ...
@@ -16,6 +16,7 @@ a real challenge folder has no poses.json.
 
 from __future__ import annotations
 
+import functools
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,27 @@ import cv2
 import numpy as np
 
 VIEW_NAMES = ("front", "left", "back", "right")
+# Every count of photos, spots or map hops in nav/ was tuned on recordings with a photo every
+# REFERENCE_SPACING ticks; per_photo() converts such a count to a map with other spacing.
+REFERENCE_SPACING = 5
+SPACING_FILE = "ticks_per_photo.txt"  # written by the local recorders (testbed, --local)
+
+
+@functools.cache
+def capture_every(data_dir: Path) -> int:
+    """Ticks between consecutive photos of one recorded drive. The local recorders write it
+    to SPACING_FILE; without that file it is 5 for the kit's ``local-*`` and the testbed's
+    ``eval-*`` folders, and 1 for everything else (the server records every tick)."""
+    data_dir = Path(data_dir)
+    if (data_dir / SPACING_FILE).exists():
+        return int((data_dir / SPACING_FILE).read_text().strip())
+    return 5 if data_dir.name.startswith(("local-", "eval-")) else 1
+
+
+def per_photo(count: float, ticks_per_photo: float) -> int:
+    """A count tuned in photos REFERENCE_SPACING ticks apart, for photos ``ticks_per_photo``
+    ticks apart (the same distance driven): 30 hops at 5 ticks a photo is 150 at 1."""
+    return max(1, round(count * REFERENCE_SPACING / ticks_per_photo))
 
 
 @dataclass(frozen=True)
@@ -36,6 +58,11 @@ class Photo:
     number: int  # which record of that drive: the row in data_info.json (and poses.json)
     path: Path
     actions: tuple[str, ...]  # the move(s) recorded right after this photo; a rough hint only
+
+    @property
+    def tick(self) -> int:
+        """When along its drive the photo was taken, in ticks from the drive's start."""
+        return self.number * capture_every(self.path.parent.parent)
 
     @property
     def key(self) -> str:
