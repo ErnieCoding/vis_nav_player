@@ -31,7 +31,7 @@ import numpy as np
 
 from nav.data import Photo, load_photos, read_image, split_goal_photo, write_atomic
 from nav.floor import floor_view, refine
-from nav.geometry import rotation_fit
+from nav.geometry import planar_fit, rotation_fit
 from nav.matching import Matcher
 
 CELL = 0.2
@@ -47,6 +47,7 @@ WALL_SHARE = 0.25  # ...and wall base points there number less than this share o
 WALL_MIN = 6  # a cell with this many wall base points (and few floor sightings) is a wall
 GOAL_EXPLAINED = 25  # a photo on the goal spot: a goal view matches it as a pure turn this well
 GOAL_STRIDE = 2  # goal search: every this-many-th photo
+WIDE_GAIN = 0.03  # a wide search's pose wins over the small one's by this much floor agreement
 
 
 @dataclass
@@ -97,6 +98,7 @@ def one_tick(pose, actions) -> tuple[float, float, float]:
 
 def track_route(photos: list[Photo]) -> tuple[np.ndarray, np.ndarray, dict, dict]:
     """One drive's poses, tick by tick, and what its photos saw (for the cells)."""
+    cv2.setNumThreads(1)  # one process per drive: no thread pool each on top
     matcher = Matcher()
     poses = np.zeros((len(photos), 3))
     quality = np.zeros(len(photos))
@@ -115,19 +117,36 @@ def track_route(photos: list[Photo]) -> tuple[np.ndarray, np.ndarray, dict, dict
             if change < STILL_DIFF:  # pushing a wall: no move (the floor repeats every 0.2 m)
                 pred = (pose[0], pose[1], pred[2])
         feat = None
-        if prev_image is not None and turning and not drives:
-            # the turn from the images (a label can lie: scraping a wall turns the robot)
+        twist = 0.0
+        if prev_image is not None and (turning or drives):
+            # the turn from the images (a label can lie: scraping a wall turns the robot,
+            # and a drive into a wall slides and twists it by up to 10 deg a tick)
             if prev_feat is None:
                 prev_feat = matcher.features(prev_image)
             feat = matcher.features(image)
-            turn, explained = rotation_fit(*matcher.match(prev_feat, feat))
-            if explained >= 12:
-                pred = (pose[0], pose[1], pose[2] + math.radians(turn))
+            pa, pb = matcher.match(prev_feat, feat)
+            if turning and not drives:
+                turn, explained = rotation_fit(pa, pb)
+                if explained >= 12:
+                    pred = (pose[0], pose[1], pose[2] + math.radians(turn))
+            elif len(pa) >= 12:
+                # a collision moves the robot ~1 cm: still close to a pure turn, and the
+                # rotation fit measures it to under a degree (planar_fit: up to 6 deg off)
+                twist, explained = rotation_fit(pa, pb)
+                if explained >= 12 and abs(twist - math.degrees(pred[2] - pose[2])) > 2.0:
+                    pred = (pred[0], pred[1], pose[2] + math.radians(twist))
         view = floor_view(image)
         # one tick of prediction is off by ~1 cm and a fraction of a degree: a small search
         # (125 poses; measured on maze 21-3 drive 0, 800 photos: 0.66 cm median / 3.4 cm max,
         # heading 0.39 deg median / 4 deg max; 64 ms a photo on a loaded machine vs 157 ms)
-        pose, share = refine(pred, view, xy=0.02, yaw_deg=1.5, steps=5)
+        pose_s, share = refine(pred, view, xy=0.02, yaw_deg=1.5, steps=5)
+        if drives:
+            # a collision moves and twists the robot more than one tick of noise: also look
+            # wider, and keep it if the floor agrees clearly better
+            pose_w, share_w = refine(pred, view, xy=0.05, yaw_deg=12.0, steps=7, yaw_steps=13)
+            if share_w > share + WIDE_GAIN:
+                pose_s, share = pose_w, share_w
+        pose = pose_s
         poses[k], quality[k] = pose, share
         count_seen(floor_seen, wall_seen, view, pose)
         prev_image, prev_diff, prev_feat = image, diff_image, feat
@@ -179,56 +198,143 @@ def _track(job):
     return track_route(job)
 
 
-def find_goal(photos: list[Photo], poses: np.ndarray, free: set, goal_views) -> tuple:
-    """The goal pose: where the goal views were taken, facing view 0.
+GOAL_CAM_H = 0.16  # measured: the goal views' camera stands 0.16 m above the floor (ours 0.21)
+GOAL_LINE_TOL = 0.01  # a goal view's wall base this close to a grid line counts as on it
+GOAL_NEAR_M = 0.35  # photos this close to a candidate goal cell vouch for it
+GOAL_SHORTLIST = 0.9  # candidates within this share of the best geometric score
 
-    A photo taken on (or within a few cm of) the goal spot sees a goal view as a pure turn;
-    from its pose and that turn follows the heading of view 0. The goal is the free cell
-    whose centre those photos crowd around (weighted by how well they match), and the
-    heading is their weighted circular mean, from the photos nearest that centre."""
+
+def goal_scans(goal_views) -> list:
+    """The four goal views as floor views (camera GOAL_CAM_H high), with each view's turn
+    from view 0 in radians."""
     from nav.homing import VIEW_TURN
 
+    return [(math.radians(VIEW_TURN[k]), floor_view(v, GOAL_CAM_H)) for k, v in enumerate(goal_views)]
+
+
+def goal_yaw_mod90(scans) -> tuple[float, float]:
+    """View 0's heading modulo 90 deg: the goal sits on a cell centre and the walls' bases
+    run along the 0.2 m grid lines through cell centres, so with the camera at the origin
+    the right heading puts every wall base point on a line. Returns (yaw, share on lines)."""
+    r, alpha = [], []
+    for offset, view in scans:
+        r.append(np.hypot(view.wall_x, view.wall_z))
+        alpha.append(offset + np.arctan2(-view.wall_x, view.wall_z))
+    r, alpha = np.concatenate(r), np.concatenate(alpha)
+    if len(r) < 10:
+        return 0.0, 0.0
+
+    def score(psis):
+        ang = psis[:, None] + alpha[None, :]
+        wx, wy = r * np.cos(ang) / CELL, r * np.sin(ang) / CELL
+        off = np.minimum(np.abs(wx - np.round(wx)), np.abs(wy - np.round(wy))) * CELL
+        return (off < GOAL_LINE_TOL).sum(1)
+
+    coarse = np.radians(np.arange(0.0, 90.0, 0.25))
+    best = coarse[int(np.argmax(score(coarse)))]
+    fine = best + np.radians(np.arange(-0.5, 0.501, 0.02))
+    counts = score(fine)
+    # the middle of the best plateau
+    top = fine[counts == counts.max()]
+    yaw = float(np.mean(top))
+    return yaw, float(counts.max()) / len(r)
+
+
+def goal_geometry_scores(scans, yaw0: float, cells, free: set, walls: set) -> dict:
+    """For each candidate (cell, yaw = yaw0 + 90 k): how well the four goal views fit there:
+    floor colours against the checkerboard, and the wall bases on the map's walls (not in
+    cells the map knows to be free). (Floor pixels inside wall cells are fine: the floor
+    reaches the panel through the wall cell's centre.)"""
+    out = {}
+    for c in cells:
+        cx, cy = c[0] * CELL, c[1] * CELL
+        for k in range(4):
+            yaw = yaw0 + k * math.pi / 2
+            total = 0.0
+            for offset, view in scans:
+                a = yaw + offset
+                ca, sa = math.cos(a), math.sin(a)
+                wx = cx + view.z * ca + view.x * sa
+                wy = cy + view.z * sa - view.x * ca
+                odd = (np.floor(wx) + np.floor(wy)) % 2 == 1
+                total += float((odd == view.blue).sum())
+                if len(view.wall_x):
+                    bx = cx + view.wall_z * ca + view.wall_x * sa
+                    by = cy + view.wall_z * sa - view.wall_x * ca
+                    bc = zip(np.round(bx / CELL).astype(int).tolist(), np.round(by / CELL).astype(int).tolist())
+                    for wc in bc:
+                        if wc in free:
+                            total -= 5.0
+                        elif wc in walls:
+                            total += 2.0
+            out[(c, k)] = total
+    return out
+
+
+def find_goal(
+    photos: list[Photo], poses: np.ndarray, free: set, goal_views, walls: set | None = None,
+    floor_seen: dict | None = None,
+) -> tuple:
+    """The goal pose: where the goal views were taken, facing view 0.
+
+    Goals stand on cell centres. The goal views' wall bases fix view 0's heading modulo
+    90 deg (goal_yaw_mod90); every seen cell and each of the four headings is then scored by
+    how well the goal views' floor and walls fit the map there; among the best of those,
+    the exploration photos taken nearby that match a goal view (as a turn, through the
+    tracked pose) pick the cell, and the heading branch they agree with."""
+    from nav.homing import VIEW_TURN
+
+    walls = walls or set()
+    scans = goal_scans(goal_views)
+    yaw0, on_lines = goal_yaw_mod90(scans)
+    cells = set(free)
+    if floor_seen:
+        cells |= {c for c, n in floor_seen.items() if n >= 3 and c not in walls}
+    geo = goal_geometry_scores(scans, yaw0, cells, free, walls)
+    best_geo = max(geo.values())
+    floor_px = sum(len(v) for _, v in scans)
+    shortlist = [ck for ck, s in geo.items() if s >= best_geo - (1 - GOAL_SHORTLIST) * floor_px]
+    # appearance: photos near each shortlisted cell, matched against the goal views
     matcher = Matcher()
     views = [matcher.features(v) for v in goal_views]
-    hits = []  # (photo index, explained, heading of view 0)
-    for i in range(0, len(photos), GOAL_STRIDE):
-        feat = matcher.photo_features(photos[i])
+    near_photos = set()
+    for (c, _k) in shortlist:
+        d = np.hypot(poses[:, 0] - c[0] * CELL, poses[:, 1] - c[1] * CELL)
+        near_photos |= set(np.flatnonzero(d < GOAL_NEAR_M).tolist())
+    support: dict = {ck: 0.0 for ck in shortlist}
+    for i in sorted(near_photos)[:: max(1, len(near_photos) // 1500)]:
+        feat = matcher.features(read_image(photos[i]))
         for k, view in enumerate(views):
             pa, pb = matcher.match(feat, view)
-            if len(pa) < GOAL_EXPLAINED:
+            if len(pa) < 8:
                 continue
             turn, explained = rotation_fit(pa, pb, horizontal_only=True)
-            if explained >= GOAL_EXPLAINED:
-                heading = poses[i, 2] + math.radians(turn - VIEW_TURN[k])
-                hits.append((i, explained, heading))
-        matcher._cache.clear()
-    if not hits:
-        raise RuntimeError("no photo matches a goal view as a pure turn")
-    idx = np.array([h[0] for h in hits])
-    w = np.array([h[1] for h in hits], float)
-    # the cell the strong matches crowd around: weighted vote over cells near each hit
-    votes: dict = {}
-    for i, weight in zip(idx, w, strict=True):
-        c = cell_of(poses[i, 0], poses[i, 1])
-        d = math.hypot(poses[i, 0] - c[0] * CELL, poses[i, 1] - c[1] * CELL)
-        votes[c] = votes.get(c, 0.0) + weight * math.exp(-((d / 0.05) ** 2))
-    ranked = sorted(votes, key=votes.get, reverse=True)
-    goal_cell = next((c for c in ranked if c in free), ranked[0])
-    gx, gy = goal_cell[0] * CELL, goal_cell[1] * CELL
-    d = np.hypot(poses[idx, 0] - gx, poses[idx, 1] - gy)
-    near = d < 0.06
-    if not near.any():
-        near = d <= np.sort(d)[min(4, len(d) - 1)]
-    headings = np.array([h[2] for h in hits])[near]
-    weights = w[near] * np.exp(-((d[near] / 0.04) ** 2))
-    yaw = math.atan2(
-        float((weights * np.sin(headings)).sum()), float((weights * np.cos(headings)).sum())
-    )
+            if explained < 6:
+                continue
+            heading = poses[i, 2] + math.radians(turn - VIEW_TURN[k])
+            for (c, kk) in shortlist:
+                d = math.hypot(poses[i, 0] - c[0] * CELL, poses[i, 1] - c[1] * CELL)
+                if d > GOAL_NEAR_M:
+                    continue
+                dyaw = abs(wrap_angle(heading - (yaw0 + kk * math.pi / 2)))
+                if dyaw < math.radians(35):
+                    support[(c, kk)] += explained * math.exp(-((d / 0.15) ** 2))
+    ranked = sorted(shortlist, key=lambda ck: (support[ck], geo[ck]), reverse=True)
+    (gc, gk) = ranked[0]
+    gyaw = wrap_angle(yaw0 + gk * math.pi / 2)
     print(
-        f"goal: cell {goal_cell} ({gx:.2f}, {gy:.2f}), heading {math.degrees(yaw):.1f} deg, "
-        f"from {int(near.sum())} photos on the spot ({len(hits)} goal-view matches in all)"
+        f"goal: cell {gc} ({gc[0] * CELL:.2f}, {gc[1] * CELL:.2f}), heading "
+        f"{math.degrees(gyaw):.1f} deg (mod-90 fit {on_lines:.0%} on lines; "
+        f"{len(shortlist)} geometric candidates, support "
+        + ", ".join(f"{ck}:{support[ck]:.0f}/{geo[ck]:.0f}" for ck in ranked[:4])
+        + ")",
+        flush=True,
     )
-    return gx, gy, yaw
+    return gc[0] * CELL, gc[1] * CELL, gyaw
+
+
+def wrap_angle(a: float) -> float:
+    return (a + math.pi) % (2 * math.pi) - math.pi
 
 
 def build_metric_map(data_dir: Path) -> MetricMap:
@@ -236,20 +342,28 @@ def build_metric_map(data_dir: Path) -> MetricMap:
     routes = sorted({p.route for p in photos})
     jobs = [[p for p in photos if p.route == r] for r in routes]
     print(f"metric map: tracking {len(photos)} photos on {len(jobs)} drives", flush=True)
-    poses_l, quality_l, floor_seen, wall_seen = [], [], {}, {}
-    with ProcessPoolExecutor(len(jobs)) as pool:
-        for poses, quality, fs, ws in pool.map(_track, jobs):
-            poses_l.append(poses)
-            quality_l.append(quality)
-            for c, n in fs.items():
-                floor_seen[c] = floor_seen.get(c, 0) + n
-            for c, n in ws.items():
-                wall_seen[c] = wall_seen.get(c, 0) + n
-    poses = np.concatenate(poses_l)
-    quality = np.concatenate(quality_l)
+    track_path = metric_map_file(data_dir).with_name("metric_track.pkl")
+    if track_path.exists():
+        poses, quality, floor_seen, wall_seen = pickle.loads(track_path.read_bytes())
+    else:
+        poses_l, quality_l, floor_seen, wall_seen = [], [], {}, {}
+        with ProcessPoolExecutor(len(jobs)) as pool:
+            for poses, quality, fs, ws in pool.map(_track, jobs):
+                poses_l.append(poses)
+                quality_l.append(quality)
+                for c, n in fs.items():
+                    floor_seen[c] = floor_seen.get(c, 0) + n
+                for c, n in ws.items():
+                    wall_seen[c] = wall_seen.get(c, 0) + n
+        poses = np.concatenate(poses_l)
+        quality = np.concatenate(quality_l)
+        track_path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(track_path, pickle.dumps((poses, quality, floor_seen, wall_seen)))
     free, walls = classify(floor_seen, wall_seen, poses)
     print(f"metric map: {len(free)} free cells, {len(walls)} wall cells", flush=True)
-    goal = find_goal(photos, poses, free, split_goal_photo(data_dir))
+    goal = find_goal(
+        photos, poses, free, split_goal_photo(data_dir), walls=walls, floor_seen=floor_seen
+    )
     return MetricMap(
         poses=poses,
         routes=np.array([p.route for p in photos]),

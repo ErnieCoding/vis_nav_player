@@ -8,16 +8,19 @@ maze's free cells, drive it straight, turn only at corners.
 
 The map (nav/metric_map.py) gives the free 0.2 m cells and the goal pose. Each step:
 
-  where am I    the pose predicted from the move just made (0.03 m a FORWARD tick, 3.44 deg a
-                turn tick, measured values for arcs), corrected against the floor's
-                checkerboard and the walls' grid (nav/floor.py); a drive that did not change
-                the picture did not move (pushing a wall: the floor repeats every 0.2 m)
+  where am I    the pose predicted from the move just made (0.03 m a FORWARD tick, 0.06 rad a
+                turn tick, measured values for arcs), the turn measured from the last two
+                frames where they overlap, then corrected against the floor's checkerboard
+                and the walls' grid (nav/floor.py). A drive that did not change the picture
+                did not move (pushing a wall: the floor repeats every 0.2 m); a drive that
+                twisted the picture hit something, and gets a wider search.
   where to go   Dijkstra over (cell, heading) with the oracle's own costs: 6.67 ticks per
                 0.2 m, 26.2 per 90 deg turn, plus the final turn to the goal heading; the next
                 waypoint is the end of the straight stretch ahead (the next corner)
-  how           turn in place at corners only; drive straight, correcting small heading
-                errors with arcs; never drive into a wall the camera sees ahead (the map is
-                wrong there: block it and re-plan)
+  how           turn in place at corners only, by the exact angle toward the next corner
+                (which also absorbs any sideways offset); drive straight in long bursts;
+                never drive into a wall the camera sees ahead (the map is wrong there:
+                block it and re-plan)
   at the goal   onto the cell's centre, turn to the goal heading, check in
 """
 
@@ -30,15 +33,13 @@ from pathlib import Path
 import cli
 import numpy as np
 from nav.floor import floor_view, has_edge, refine
-from nav.homing import Facing
+from nav.geometry import rotation_fit
 from nav.matching import Matcher
 from nav.metric_map import (
     ARC_M,
     ARC_RAD,
     CELL,
     SPAWN,
-    TICK_M,
-    TICK_RAD,
     MetricMap,
     build_metric_map,
     cell_of,
@@ -46,19 +47,22 @@ from nav.metric_map import (
 )
 from vis_nav_sdk import Action, Agent, Observation, SessionInfo, run
 
-FWD_COST = CELL / TICK_M  # ticks per cell
-TURN_COST = math.radians(90) / TICK_RAD  # ticks per quarter turn
+TICK_M = 0.0301  # measured: one FORWARD tick, 3.01 +- 0.2 cm
+TICK_RAD = 0.06  # one LEFT/RIGHT tick (3.4377 deg; 26 ticks = 89.4 +- 0.25 deg measured)
+FWD_COST = CELL / 0.03  # the oracle's ticks per cell
+TURN_COST = math.radians(90) / TICK_RAD  # the oracle's ticks per quarter turn
 DIRS = [(1, 0), (0, 1), (-1, 0), (0, -1)]  # heading 0, 90, 180, 270 deg
-TURN_TOL = math.radians(4.0)  # at a corner: turn in place when further off than this
-ARC_TOL = math.radians(2.0)  # driving: correct with an arc when further off than this
-REACHED_M = 0.03  # a corner / the goal centre counts as reached this close
-MAX_BURST = 8  # forward ticks per move at most (then look again)
-STILL_DIFF = 6.0  # a drive that changed the mean pixel by less than this did not move
-WALL_AHEAD_X = 0.10  # a wall base this close to our line of travel...
-WALL_MARGIN = 0.08  # ...nearer than the waypoint plus this is in the way
-BACKOFF_TICKS = 2
-FACE_TOL_DEG = 3.0  # at the goal: correct the heading when the front view says this far off
-FACE_SURE = 20  # ...on this much evidence (matches a pure turn explains)
+TURN_TOL = math.radians(2.6)  # turn in place when the bearing is further off than this
+ARC_TOL = math.radians(1.6)  # driving: correct with an arc when further off than this
+CENTRE_M = 0.035  # a corner's centre counts as reached this close (along the travel)
+GOAL_M = 0.04  # the goal's centre counts as reached this close
+MAX_BURST = 40  # forward ticks per move at most (1.2 m; measured noise 0.2 cm a tick)
+STILL_DIFF = 4.0  # a drive that changed the mean pixel by less than this did not move
+WALL_AHEAD_X = 0.08  # a wall base this close to our line of travel...
+WALL_MARGIN = 0.12  # ...nearer than the waypoint minus this is in the way
+BACKOFF_TICKS = 3
+FACE_TOL_DEG = 1.8  # at the goal: turn when further off the goal heading than this
+WIDE_GAIN = 0.03  # a wide search's pose wins over the small one's by this much agreement
 
 
 def wrap(a: float) -> float:
@@ -75,54 +79,86 @@ class MetricAgent(Agent):
             self.map.save(path)
         self.goal = self.map.goal
         self.goal_cell = self.map.goal_cell
-        self.facing = Facing(Matcher())
+        self.matcher = Matcher()
         self._reset()
 
     def _reset(self) -> None:
         self.free = set(self.map.free) | {self.goal_cell}
         self.blocked: set = set()  # (cell, cell) moves found impossible this attempt
         self.pose = SPAWN
-        self.sig_xy, self.sig_yaw = 0.01, math.radians(1.0)
         self.last_step: int | None = None
         self.last_move: tuple[Action, int] | None = None
         self.last_image = None
+        self.last_feat = None
         self.path: list = []
         self.status = ""
         self.mode = "navigate"
         self.stuck = 0  # drives in a row that did not move us
         self.backoff = 0
-        self.faced = 0
         self.share = 0.0
+        self.track_note = ""
+        self.plan_cost = None
 
     def setup(self, info: SessionInfo) -> None:
         self._reset()
-        self.facing.start(info)
 
     # -- where am I
 
     def track(self, obs: Observation) -> None:
-        moved_ok = True
-        if self.last_step is not None and obs.step != self.last_step and self.last_move:
+        image16 = obs.image.astype(np.int16)
+        feat = None
+        xy, yaw_deg, wide = 0.02, 1.5, False
+        self.track_note = ""
+        if self.last_step is not None and self.last_move:
             action, _ = self.last_move
             ticks = obs.step - self.last_step  # what really ran
             drives = bool(action & (Action.FORWARD | Action.BACKWARD))
-            if drives and self.last_image is not None:
-                change = float(np.mean(np.abs(obs.image.astype(np.int16) - self.last_image)))
+            turns = bool(action & (Action.LEFT | Action.RIGHT))
+            moved = True
+            if drives and ticks > 0:
+                change = float(np.mean(np.abs(image16 - self.last_image)))
                 if change < STILL_DIFF:
-                    moved_ok = False
-            self.pose = self.predict(self.pose, action, ticks, moved_ok)
-            self.sig_xy += 0.01 * ticks * drives
-            self.sig_yaw += math.radians(0.3) * ticks
-            self.stuck = 0 if moved_ok or not drives else self.stuck + 1
+                    moved = False
+                    self.track_note = f"no move (change {change:.1f})"
+            if drives and ticks > 0:
+                self.stuck = 0 if moved else self.stuck + 1
+            pred = self.predict(self.pose, action, ticks, moved)
+            if ticks > 0 and (turns or (drives and ticks <= 3)):
+                # the turn from the images: exact for a pure turn, and for a short drive
+                # close enough to show a collision's twist
+                feat = self.matcher.features(obs.image)
+                if self.last_feat is None:
+                    self.last_feat = self.matcher.features(self.last_image.astype(np.uint8))
+                pa, pb = self.matcher.match(self.last_feat, feat)
+                expect = math.degrees(wrap(pred[2] - self.pose[2]))
+                if len(pa) >= 12 and abs(expect) < 100:
+                    turn, explained = rotation_fit(pa, pb)
+                    if explained >= 12 and abs(turn - expect) < 15:
+                        if abs(turn - expect) > 2.0:
+                            self.track_note += f" image turn {turn:+.1f} vs {expect:+.1f}"
+                            wide = drives
+                        pred = (pred[0], pred[1], self.pose[2] + math.radians(turn))
+            if drives:
+                xy = 0.015 + 0.004 * ticks
+                yaw_deg = 1.5 + 0.05 * ticks
+                wide = wide or not moved
+            if turns and not drives:
+                xy, yaw_deg = 0.015, 1.5 + 0.06 * ticks
+            self.pose = pred
         view = floor_view(obs.image)
         self.view = view
-        xy = min(0.09, max(0.03, 2.5 * self.sig_xy))  # under half the 0.2 m wall spacing
-        yaw_deg = min(30.0, max(3.0, math.degrees(2.5 * self.sig_yaw)))
-        self.pose, self.share = refine(self.pose, view, xy=xy, yaw_deg=yaw_deg, steps=9)
-        if has_edge(view) or len(view.wall_x) > 20:
-            self.sig_xy, self.sig_yaw = 0.005, math.radians(0.5)
+        pose_s, share = refine(self.pose, view, xy=min(xy, 0.08), yaw_deg=min(yaw_deg, 8.0), steps=7)
+        if wide or (self.last_move and self.last_move[0] & (Action.FORWARD | Action.BACKWARD)):
+            pose_w, share_w = refine(self.pose, view, xy=0.06, yaw_deg=12.0, steps=7, yaw_steps=13)
+            if share_w > share + WIDE_GAIN:
+                self.track_note += f" wide {share_w:.2f}>{share:.2f}"
+                pose_s, share = pose_w, share_w
+        if len(view) >= 20:
+            self.pose = pose_s
+        self.share = share
         self.last_step = obs.step
-        self.last_image = obs.image.astype(np.int16)
+        self.last_image = image16
+        self.last_feat = feat
 
     @staticmethod
     def predict(pose, action: Action, ticks: int, moved: bool):
@@ -182,6 +218,7 @@ class MetricAgent(Agent):
                     heapq.heappush(heap, (new, n, nd))
         if best_end is None:
             return []
+        self.plan_cost = best_cost
         states, s = [], best_end
         while True:
             states.append(s)
@@ -194,7 +231,8 @@ class MetricAgent(Agent):
                 cells.append(c)
         return cells
 
-    def waypoint(self, path: list) -> tuple[tuple[int, int], int]:
+    @staticmethod
+    def waypoint(path: list) -> tuple[tuple[int, int], int]:
         """The end of the straight stretch that starts the path, and its index."""
         if len(path) < 2:
             return path[0], 0
@@ -214,11 +252,11 @@ class MetricAgent(Agent):
         self.last_move = move if isinstance(move, tuple) else (move, 1)
         return move
 
-    def decide(self, obs: Observation) -> Action | tuple[Action, int]:
+    def decide(self, obs: Observation, depth: int = 0) -> Action | tuple[Action, int]:
         if self.backoff:
             ticks, self.backoff = self.backoff, 0
             return (Action.BACKWARD, ticks)
-        here = self.cell()
+        x, y, yaw = self.pose
         if self.stuck >= 2 and self.path and len(self.path) > 1:
             # Two drives that did not move us: a wall the map does not have. Block the move.
             a, b = self.path[0], self.path[1]
@@ -226,14 +264,20 @@ class MetricAgent(Agent):
             self.stuck = 0
             self.backoff = BACKOFF_TICKS
             self.status = f"stuck between {a} and {b}: blocked, re-planning"
-        x, y, yaw = self.pose
-        if here == self.goal_cell:
-            gx, gy, gyaw = self.goal
-            if math.hypot(gx - x, gy - y) > REACHED_M:
+            return (Action.BACKWARD, BACKOFF_TICKS)
+        here = self.cell()
+        gx, gy, gyaw = self.goal
+        if here == self.goal_cell or math.hypot(gx - x, gy - y) < 0.12:
+            if math.hypot(gx - x, gy - y) > GOAL_M:
                 self.mode = "goal: centre"
-                return self.drive_to((gx, gy), final=True)
+                return self.drive_to((gx, gy), stop=0.0)
             self.mode = "goal: heading"
-            return self.line_up(obs.image, gyaw)
+            err = math.degrees(wrap(gyaw - yaw))
+            if abs(err) > FACE_TOL_DEG:
+                self.status = f"at the goal: turning {err:+.1f} deg to the goal heading"
+                return (Action.LEFT if err > 0 else Action.RIGHT, max(1, round(abs(err) / 3.4377)))
+            self.status = "at the goal: checking in"
+            return Action.CHECKIN
         self.mode = "navigate"
         self.path = self.plan(here)
         if not self.path:
@@ -244,25 +288,27 @@ class MetricAgent(Agent):
                 return (Action.LEFT, 6)
         corner, k = self.waypoint(self.path)
         target = (corner[0] * CELL, corner[1] * CELL)
+        if corner == self.goal_cell:
+            target = (gx, gy)
         centre = (here[0] * CELL, here[1] * CELL)
         bearing = math.atan2(target[1] - y, target[0] - x)
-        if (
-            abs(wrap(bearing - yaw)) > math.radians(45)
-            and math.hypot(centre[0] - x, centre[1] - y) > REACHED_M
-        ):
-            # a corner: turn only once on the cell's centre
-            ahead = abs(wrap(math.atan2(centre[1] - y, centre[0] - x) - yaw)) < math.pi / 2
-            if ahead or math.hypot(centre[0] - x, centre[1] - y) > 0.06:
+        off_centre = math.hypot(centre[0] - x, centre[1] - y)
+        if abs(wrap(bearing - yaw)) > math.radians(30) and off_centre > CENTRE_M:
+            # a corner: turn only on the cell's centre (driving there first)
+            to_centre = math.atan2(centre[1] - y, centre[0] - x)
+            along = off_centre * math.cos(wrap(to_centre - yaw))
+            if abs(along) > CENTRE_M:
                 self.status = f"to the centre of {here} before turning toward {corner}"
-                return self.drive_to(centre, final=False)
+                return self.drive_to(centre, stop=0.0)
         if self.wall_ahead(target):
             # the camera sees a wall before the waypoint: the map is wrong here
             nxt = self.path[1] if len(self.path) > 1 else corner
             self.blocked |= {(here, nxt), (nxt, here)}
             self.status = f"wall ahead between {here} and {nxt}: blocked, re-planning"
-            return self.decide(obs)
+            if depth < 3:
+                return self.decide(obs, depth + 1)
         self.status = f"at {here}: {len(self.path) - 1} cells to go, heading for {corner}"
-        return self.drive_to(target, final=False)
+        return self.drive_to(target, stop=0.0)
 
     def wall_ahead(self, target) -> bool:
         """Does the camera see a wall's base on our line of travel, before ``target``?"""
@@ -271,44 +317,30 @@ class MetricAgent(Agent):
         bearing = wrap(math.atan2(target[1] - y, target[0] - x) - yaw)
         if dist < 0.15 or abs(bearing) > math.radians(10) or not len(self.view.wall_x):
             return False
-        in_way = (np.abs(self.view.wall_x) < WALL_AHEAD_X) & (self.view.wall_z < dist - WALL_MARGIN)
+        in_way = (np.abs(self.view.wall_x) < WALL_AHEAD_X) & (
+            self.view.wall_z < dist - WALL_MARGIN
+        )
         return int(in_way.sum()) >= 3
 
-    def drive_to(self, target, final: bool) -> tuple[Action, int]:
+    def drive_to(self, target, stop: float) -> tuple[Action, int]:
         x, y, yaw = self.pose
         dx, dy = target[0] - x, target[1] - y
         dist = math.hypot(dx, dy)
         err = wrap(math.atan2(dy, dx) - yaw)
-        if dist > REACHED_M and abs(err) > TURN_TOL:
-            if abs(err) > math.radians(20) or dist < 0.25:
-                ticks = max(1, round(abs(err) / TICK_RAD))
-                return (Action.LEFT if err > 0 else Action.RIGHT, ticks)
-        along = dist * math.cos(err)
+        if abs(err) > TURN_TOL and (abs(err) > math.radians(12) or dist < 0.3):
+            if dist < 0.02:
+                return (Action.FORWARD, 1)
+            ticks = max(1, round(abs(err) / TICK_RAD))
+            if abs(err) > math.radians(100) and dist < 0.08:
+                # just behind us and close: back up instead of turning around
+                return (Action.BACKWARD, max(1, round(dist / TICK_M)))
+            return (Action.LEFT if err > 0 else Action.RIGHT, ticks)
+        along = dist * math.cos(err) - stop
         ticks = max(1, min(MAX_BURST, round(along / TICK_M)))
-        if abs(err) > ARC_TOL and along > 0.1:
+        if abs(err) > ARC_TOL and along > 0.15:
             arc = max(1, min(ticks, round(abs(err) / ARC_RAD)))
             return (Action.FORWARD | (Action.LEFT if err > 0 else Action.RIGHT), arc)
         return (Action.FORWARD, ticks)
-
-    def line_up(self, image, goal_yaw: float) -> Action | tuple[Action, int]:
-        """On the goal's centre: face the goal heading, cross-check with the front view."""
-        err = math.degrees(wrap(goal_yaw - self.pose[2]))
-        if abs(err) > 1.72:
-            self.status = f"at the goal: turning {err:+.1f} deg to the goal heading"
-            return (Action.LEFT if err > 0 else Action.RIGHT, max(1, round(abs(err) / 3.44)))
-        if self.faced < 1:
-            self.faced += 1
-            measured = self.facing.turn_to_front(image)
-            if measured is not None:
-                turn, explained, matches = measured
-                if explained >= FACE_SURE and abs(turn) > FACE_TOL_DEG:
-                    self.status = f"at the goal: the front view says {turn:+.1f} deg"
-                    return (
-                        Action.LEFT if turn > 0 else Action.RIGHT,
-                        max(1, round(abs(turn) / 3.44)),
-                    )
-        self.status = "at the goal: checking in"
-        return Action.CHECKIN
 
     # -- for the flight recorder and the window
 
@@ -322,7 +354,9 @@ class MetricAgent(Agent):
             "floor_px": len(self.view) if hasattr(self, "view") else 0,
             "walls": len(self.view.wall_x) if hasattr(self, "view") else 0,
             "to_go": len(self.path) - 1 if self.path else None,
+            "plan_cost": None if self.plan_cost is None else round(self.plan_cost, 1),
             "blocked": len(self.blocked) // 2,
+            "track": self.track_note,
             "status": self.status,
         }
 

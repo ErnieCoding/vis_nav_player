@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import sys
 import traceback
 from pathlib import Path
@@ -95,6 +96,7 @@ def run_once(
         viewer.attach(info)
     outcome, decisions, logged_step = "out of steps", 0, -1
     errors: list[float] = []
+    pose_errs: list = []
     handover = None
 
     while world.steps < max_steps:
@@ -118,6 +120,11 @@ def run_once(
             x, y, yaw = world.pose()
             guess = guessed_photo(agent)
             error = distance_m(answer[guess], (x, y)) if guess in answer else None
+            if hasattr(agent, "pose") and getattr(agent, "map", None) is not None and hasattr(agent.map, "free"):
+                ax, ay, ayaw = agent.pose
+                perr = math.hypot(ax - x, ay - y)
+                yerr = abs(math.degrees((ayaw - yaw + math.pi) % (2 * math.pi) - math.pi))
+                pose_errs.append((perr, yerr))
             if error is not None:
                 errors.append(error)
             log.append(
@@ -165,6 +172,8 @@ def run_once(
         "spl": round(spl, 3),
         "loc_ok": round(float(np.mean(np.array(errors) <= 0.4)), 3) if errors else None,
         "handover_m": None if handover is None else round(handover[0], 2),
+        "pose_err_cm": round(100 * max(e[0] for e in pose_errs), 1) if pose_errs else None,
+        "yaw_err_deg": round(max(e[1] for e in pose_errs), 1) if pose_errs else None,
     }
 
 
@@ -235,7 +244,8 @@ def main() -> None:
                 f"{cell(row, 'head', 5, '.0f')} {cell(row, 'pts', 3, 'd')} "
                 f"{cell(row, 'ticks', 5, 'd')} {cell(row, 'best', 5, 'd')} "
                 f"{cell(row, 'spl', 5, '.2f')} {cell(row, 'loc_ok', 6, '.0%')} "
-                f"{cell(row, 'handover_m', 8, '.2f')}"
+                f"{cell(row, 'handover_m', 8, '.2f')} pose_err {row.get('pose_err_cm')} cm "
+                f"yaw_err {row.get('yaw_err_deg')} deg"
             )
             if args.log and log:
                 with open(out / f"nav_steps_{args.size}-{seed}-{run}.csv", "w", newline="") as f:
