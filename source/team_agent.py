@@ -771,18 +771,23 @@ class TeamAgent(MetricAgent):
         if abs(err) > FACE_GOAL_DEG:
             self.status = f"at the goal: turning {err:+.1f} deg to the goal heading"
             return turn_move(err)
-        if self.final_turns < FINAL_TURNS and self.last_feat is not None:
+        seen = False  # the goal view, a turn away at most: we stand where it was taken
+        if self.last_feat is not None:
             pa, pb = self.matcher.match(self.last_feat, self.goal_feat)
             if len(pa) >= 12:
                 turn, explained = rotation_fit(pa, pb, horizontal_only=True)
-                if explained >= 12 and FACE_TOL_DEG < abs(turn) < 20:
+                seen = explained >= 12 and abs(turn) < 20
+                if seen and self.final_turns < FINAL_TURNS and abs(turn) > FACE_TOL_DEG:
                     self.final_turns += 1
                     self.status = f"goal view says turn {turn:+.1f} deg"
                     return turn_move(turn)
         recent = self.goal_fix_step is not None and (
             self.last_step - self.goal_fix_step <= CHECKIN_FIX_TICKS
         )
-        if not recent and self.checkin_tries < CHECKIN_TRIES:
+        # sure enough to check in: a goal view fix, or the goal view seen from here, or a
+        # keyframe fix just now (on tick-21-11 at the goal only the goal view's turn matched)
+        sure = recent or seen or self.since_key <= 1
+        if not sure and self.checkin_tries < CHECKIN_TRIES:
             # facing the goal heading at the goal, the goal views should match: they do not,
             # so we are not where we think; look around (the global search runs meanwhile)
             self.checkin_tries += 1
