@@ -77,6 +77,7 @@ from nav.visual_slam import (
     scan_match,
     scan_to_world,
     team_map_file,
+    trusted_photos,
     wall_scan,
 )
 from scipy.spatial import cKDTree
@@ -122,6 +123,7 @@ STRETCH_BACK_M = 0.04  # ...none of them this far back against its direction...
 STRETCH_MAX_M = 2.5  # ...is at most this long...
 CLEAR_M = 0.03  # ...and keeps this far from every wall base the route's keyframes saw
 WALL_SEEN_M = 0.8  # (wall bases seen this close: further ones are too rough)
+STRETCH_BAND_MIN_M = 0.03  # each collision halves the band, down to this
 STRETCH_ALIGNED = math.radians(30)  # heading this close to a stretch's direction: drive it...
 STRETCH_LOOK_M = 0.3  # ...steering for its line this far ahead...
 STRETCH_ARC_TOL = math.radians(2.5)  # ...arcing when further off than this...
@@ -189,10 +191,17 @@ class TeamAgent(MetricAgent):
         # as close as one tick a photo's do (every KEY_EVERY-th of those drives' photos stood
         # up to 75 cm apart: past ROUTE_JUMP_M, so the drives fell apart and no route was found)
         every = KEY_EVERY if ticks_per_photo(photos) == 1 else 1
+        # parts of drives past a blind step the map's other photos do not vouch for are left
+        # out (nav/visual_slam.trusted_photos); parts are routed as drives of their own
+        part, trusted = trusted_photos(data_dir, self.map.poses)
         keys = []
         for r in sorted({p.route for p in photos}):
             drive = [p for p in photos if p.route == r]
-            keys += [p.index for k, p in enumerate(drive) if k % every == 0 or k == len(drive) - 1]
+            keys += [
+                p.index
+                for k, p in enumerate(drive)
+                if (k % every == 0 or k == len(drive) - 1) and trusted[p.index]
+            ]
         self.key_photos = [photos[i] for i in keys]
         self.key_pose = self.map.poses[keys]
         self.recognizer = make_recognizer("vlad", pose_graph_file(data_dir).parent / "pg_vlad")
@@ -200,7 +209,7 @@ class TeamAgent(MetricAgent):
         self.key_feat = functools.lru_cache(maxsize=3000)(
             lambda k: self.matcher.features(read_image(self.key_photos[k]))
         )
-        self.key_route = np.array([p.route for p in self.key_photos])
+        self.key_route = part[keys]
         self.key_scan = functools.lru_cache(maxsize=None)(
             lambda k: scan_to_world(
                 wall_scan(floor_view(read_image(self.key_photos[k]))), tuple(self.key_pose[k])
@@ -668,7 +677,9 @@ class TeamAgent(MetricAgent):
                 self.status = "no route over the keyframes: heading for the goal"
                 return self.guard(self.drive_to((gx, gy)))
             points = np.vstack([self.key_pose[self.route, :2], [[gx, gy]]])
-            band = STRETCH_BAND_M * 0.5**self.collisions  # each collision: straighten less
+            # each collision: straighten less, down to a floor (on 7334034f4eb3 four collisions
+            # from one false twist left 4 mm: 85 stretches, 802 ticks of corner turns)
+            band = max(STRETCH_BAND_M * 0.5**self.collisions, STRETCH_BAND_MIN_M)
             walls = self.route_walls(self.route)
             self.stretch, self.stretch_i = stretches(points, yaw, gyaw, walls, band), 0
             self.progress = []

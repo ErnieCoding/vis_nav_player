@@ -35,13 +35,15 @@ from __future__ import annotations
 
 import functools
 import math
+import pickle
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
-from nav.data import load_photos, read_image, split_goal_photo
+from nav.data import load_photos, read_image, split_goal_photo, write_atomic
 from nav.floor import floor_view
 from nav.geometry import CX, CY, FX, rotation_fit
 from nav.matching import Features, Matcher
@@ -635,6 +637,102 @@ def build_team_map(data_dir: Path) -> MetricMap:
     m.free = stood
     m.moves = moves
     return m
+
+
+# -- which parts of the map to trust: a drive's photos past a blind step
+
+TRUST_BLIND = 5  # consecutive photos sharing fewer fundamental inliers: a blind step (a wall
+# point-blank, or a collision twist between photos: the odometry guessed the motion)
+TRUST_NEAR_M, TRUST_FACING = 0.25, math.radians(30)  # past one, the drive's photos are checked
+# against photos of trusted parts the map puts this close, facing this alike...
+TRUST_SAMPLES = 200  # ...this many of them along the part...
+TRUST_TESTED = 5  # ...and the part distrusted when this many such pairs were checked...
+TRUST_SHARE = 0.2  # ...and under this share were the same place (FUNDAMENTAL_MIN)
+
+
+def _overlap(photos) -> list[int]:
+    """Fundamental inliers each photo of one drive shares with the one before."""
+    cv2.setNumThreads(1)
+    matcher = Matcher()
+    out, prev = [], None
+    for photo in photos:
+        feat = matcher.features(read_image(photo))
+        if prev is None:
+            out.append(10**6)
+        else:
+            out.append(fundamental_inliers(*matcher.match(prev, feat)))
+        prev = feat
+    return out
+
+
+def trusted_photos(data_dir: Path, poses: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(part of each photo, whether the map's poses of it can be trusted). A drive's parts
+    are split at blind steps; its first starts at the spawn. A later part hangs on a motion
+    the odometry guessed: where the map puts it beside photos of trusted parts, facing alike,
+    those must look like the same place; a part that does not (on 70594c50463a: drive 0 past
+    photo 336, a collision with a wall end turned it ~80 deg and its later photos lie 2.8 m
+    off, beside other drives' photos) is not used. Cached beside the map."""
+    data_dir = Path(data_dir)
+    photos = load_photos(data_dir)
+    drives = [[p for p in photos if p.route == r] for r in sorted({p.route for p in photos})]
+    path = team_map_file(data_dir).with_name("team_overlap.pkl")
+    if path.exists():
+        overlap = pickle.loads(path.read_bytes())
+    else:
+        with ProcessPoolExecutor(len(drives)) as pool:
+            overlap = list(pool.map(_overlap, drives))
+        write_atomic(path, pickle.dumps(overlap))
+    part = np.zeros(len(photos), int)
+    spawned: list[bool] = []
+    for drive, shared in zip(drives, overlap, strict=True):
+        for k, p in enumerate(drive):
+            if k == 0 or shared[k] < TRUST_BLIND:
+                spawned.append(k == 0)
+            part[p.index] = len(spawned) - 1
+    trust_path = path.with_name("team_trust.pkl")
+    stamp = float(np.abs(poses).sum())
+    if trust_path.exists():
+        cached = pickle.loads(trust_path.read_bytes())
+        if cached["stamp"] == stamp and len(cached["trusted"]) == len(photos):
+            return part, cached["trusted"]
+    matcher = Matcher()
+    feats = functools.lru_cache(maxsize=2000)(lambda i: matcher.features(read_image(photos[i])))
+    verdict = {s: True for s, sp in enumerate(spawned) if sp}  # part -> trusted
+    changed = True
+    while changed:
+        changed = False
+        sure = np.flatnonzero(np.isin(part, [s for s, ok in verdict.items() if ok]))
+        tree = cKDTree(poses[sure, :2])
+        for s in range(len(spawned)):
+            if s in verdict:
+                continue
+            idx = np.flatnonzero(part == s)
+            tested = same = 0
+            for j in idx[:: max(1, len(idx) // TRUST_SAMPLES)]:
+                near = [
+                    int(sure[q])
+                    for q in tree.query_ball_point(poses[j, :2], TRUST_NEAR_M)
+                    if abs(wrap(poses[sure[q], 2] - poses[j, 2])) < TRUST_FACING
+                ]
+                if not near:
+                    continue
+                q = min(near, key=lambda q: math.hypot(*(poses[q, :2] - poses[j, :2])))
+                tested += 1
+                same += fundamental_inliers(*matcher.match(feats(int(j)), feats(q))) >= (
+                    FUNDAMENTAL_MIN
+                )
+            if tested >= TRUST_TESTED:
+                verdict[s] = same >= TRUST_SHARE * tested
+                changed = True
+                print(
+                    f"map trust: part {s} ({len(idx)} photos past a blind step): {same} of "
+                    f"{tested} beside trusted photos look alike: "
+                    f"{'trusted' if verdict[s] else 'NOT USED'}",
+                    flush=True,
+                )
+    trusted = np.array([verdict.get(s, True) for s in part])
+    write_atomic(trust_path, pickle.dumps({"stamp": stamp, "trusted": trusted}))
+    return part, trusted
 
 
 # -- low-level position: the wall bases as a scan
