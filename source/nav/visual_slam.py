@@ -33,6 +33,7 @@ the answer key: no bias (ratio 0.996), spread about 15%.
 
 from __future__ import annotations
 
+import functools
 import math
 from pathlib import Path
 
@@ -410,6 +411,92 @@ def trajectory_cells(photos, poses: np.ndarray) -> tuple[set, set]:
     return stood, moves
 
 
+REL_ONE_TICK = True  # on one-tick data too (21-3: drive errors 7/32/14 cm -> 4/18/10)
+REL_TOP = 12  # relative loop closures: VLAD candidates measured per keyframe
+REL_GAP = 12  # ...not keyframes this close along the same drive (odometry's business)
+REL_GATE_M = (None, 1.0)  # ...the estimate must put the pair this close: round 0 none, round 1
+REL_FUNDAMENTAL = (40, 20)  # ...SIFT matches one fundamental matrix explains (per round)
+REL_SCAN_SHARE = 0.6  # ...the wall scans agree this well at the measured relative pose
+REL_AGREE_M, REL_AGREE_RAD = 0.15, math.radians(10)  # ...and with the keypoints' this closely
+REL_SIGMA_PINNED, REL_SIGMA_FREE = 0.02, 0.05  # an edge's error: scan pins both axes / not
+REL_SIGMA_RAD = math.radians(1.5)
+REL_TURN_GATE = math.radians(20)  # ...and its turn agrees with the estimated headings this well
+_REL_CACHE: dict = {}  # (first photo, second photo) -> measured (inliers, pose, sigma) or None
+
+
+def relative_closures(ctx: dict) -> list:
+    """Several ticks a photo: keyframes are a few tens of centimetres apart, so a drive
+    rarely stands on another's exact spot (the same-spot closures find few). Relative-pose
+    loop closures instead: two keyframes VLAD says look alike, whose SIFT matches RANSAC
+    accepts (one fundamental matrix), get the pose the floor keypoints measure between them
+    (keypoint_motion), refined by laying one's wall scan onto the other's (scan_match), and
+    kept when both agree. Round 0 takes only strong pairs, wherever the estimate puts them
+    (drives the odometry has not yet tied together); round 1 weaker ones the estimate puts
+    close. Edges as odometry's: (a, b, b's pose in a's frame, sigma_m, sigma_rad)."""
+    if ctx["ticks"] == 1 and not REL_ONE_TICK:
+        return []
+    key_photos, x = ctx["key_photos"], ctx["x"]
+    fingerprints, matcher, features = ctx["fingerprints"], ctx["matcher"], ctx["features"]
+    gate, need = REL_GATE_M[ctx["round"]], REL_FUNDAMENTAL[ctx["round"]]
+
+    @functools.lru_cache(maxsize=4000)
+    def scan(k: int) -> np.ndarray:
+        return wall_scan(floor_view(read_image(key_photos[k])))
+
+    edges = []
+    for a in range(len(key_photos)):
+        sim = fingerprints @ fingerprints[a]
+        top = np.argpartition(-sim, 3 * REL_TOP)[: 3 * REL_TOP]
+        tried = 0
+        for b in top[np.argsort(-sim[top])]:
+            b = int(b)
+            pa, pb = key_photos[a], key_photos[b]
+            if b <= a or (pa.route == pb.route and abs(a - b) < REL_GAP):
+                continue
+            if gate is not None and math.hypot(*(x[a, :2] - x[b, :2])) > gate:
+                continue
+            tried += 1
+            if tried > REL_TOP:
+                break
+            pair = (pa.index, pb.index)
+            if pair not in _REL_CACHE:
+                _REL_CACHE[pair] = measure_relative(
+                    matcher, features(a), features(b), scan(a), scan(b)
+                )
+            got = _REL_CACHE[pair]
+            if got is None or got[0] < need:
+                continue
+            # the headings are good to a degree or two (wall headings), or off by quarter
+            # turns where a drive flipped; an L-shaped corner's walls fit a quarter turn too
+            if abs(math.remainder(x[b, 2] - x[a, 2] - got[1][2], 2 * math.pi)) > REL_TURN_GATE:
+                continue
+            edges.append((a, b, got[1], got[2], REL_SIGMA_RAD))
+    return edges
+
+
+def measure_relative(matcher: Matcher, feat_a, feat_b, scan_a, scan_b):
+    """(fundamental inliers, b's pose in a's frame, sigma_m) for two keyframes the floor
+    keypoints and the wall scans agree on, or None."""
+    m_a, m_b = matcher.match(feat_a, feat_b)
+    if len(m_a) < REL_FUNDAMENTAL[1]:
+        return None
+    inliers = fundamental_inliers(m_a, m_b)
+    if inliers < REL_FUNDAMENTAL[1]:
+        return None
+    rel, _ = keypoint_motion(matcher, feat_a, feat_b)
+    if rel is None or len(scan_a) < SCAN_ODO_MIN or len(scan_b) < SCAN_ODO_MIN:
+        return None
+    got = scan_match(scan_b, cKDTree(scan_a), scan_a, rel)
+    if got is None or got[2] < REL_SCAN_SHARE:
+        return None
+    pose, _, _, pinned = got
+    if math.hypot(pose[0] - rel[0], pose[1] - rel[1]) > REL_AGREE_M:
+        return None
+    if abs(math.remainder(pose[2] - rel[2], 2 * math.pi)) > REL_AGREE_RAD:
+        return None
+    return inliers, pose, REL_SIGMA_PINNED if all(pinned) else REL_SIGMA_FREE
+
+
 def build_team_map(data_dir: Path) -> MetricMap:
     """The pose-graph map; its free cells are the trajectory's (``trajectory_cells``) and it
     carries the moves between them (``moves``) for the planner."""
@@ -420,6 +507,7 @@ def build_team_map(data_dir: Path) -> MetricMap:
         fit_check=False,
         closure_ransac=FUNDAMENTAL_MIN,
         goal_finder=keypoint_goal,
+        closure_fn=relative_closures,
     )
     photos = load_photos(data_dir)
     stood, moves = trajectory_cells(photos, m.poses)

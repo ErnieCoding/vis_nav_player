@@ -450,10 +450,13 @@ def build_pose_graph_map(
     fit_check: bool = True,
     closure_ransac: int = 0,
     goal_finder=None,
+    closure_fn=None,
 ) -> MetricMap:
     """The pose-graph map (approach 5's defaults). The team approach (nav/visual_slam.py)
     passes its own odometry, no floor-grid landmarks and no floor-fit check, RANSAC-verified
-    loop closures (``closure_ransac``: fundamental-matrix inliers needed) and its own goal."""
+    loop closures (``closure_ransac``: fundamental-matrix inliers needed), relative-pose loop
+    closures of its own (``closure_fn``: edges like odometry's, two rounds, from the estimate
+    so far) and its own goal."""
     t0 = time.time()
     data_dir = Path(data_dir)
     photos = load_photos(data_dir)
@@ -571,6 +574,29 @@ def build_pose_graph_map(
         DEBUG.setdefault("stages", []).append(
             (f"closures {gate_m} m", dict(zip(keys, map(tuple, x))))
         )
+    if closure_fn is not None:
+        base_odom = list(graph.odom)
+        for round_ in range(2):
+            edges = closure_fn(
+                {
+                    "round": round_,
+                    "ticks": ticks,
+                    "key_photos": key_photos,
+                    "x": x,
+                    "fingerprints": fingerprints,
+                    "matcher": matcher,
+                    "features": features,
+                }
+            )
+            graph.odom = base_odom + edges
+            print(
+                f"pose graph: {len(edges)} relative loop closures, round {round_} "
+                f"({time.time() - t0:.0f} s)",
+                flush=True,
+            )
+            if edges:
+                x = graph.solve(x, iterations=60)
+            DEBUG["relative"] = [(keys[a], keys[b], e) for a, b, e, *_ in edges]
     print(f"pose graph: solved with loop closures ({time.time() - t0:.0f} s)", flush=True)
 
     # floor-grid landmarks: the checkerboard (1 m squares) and the wall grid (0.2 m) are laid

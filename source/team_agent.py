@@ -46,6 +46,7 @@ from metric_agent import (
     GOAL_M,
     MAX_ARC,
     STILL_DIFF,
+    TICK_DEG,
     TICK_M,
     TICK_RAD,
     MetricAgent,
@@ -121,6 +122,18 @@ BACK_MAX_M = 1.0  # a stretch this short may be driven backward when that saves 
 BACK_COST = 1.15  # ...its ticks counted this much dearer (blind, steered by turns only)
 BACK_TOL = math.radians(5)  # backward: turn on the spot when further off the line than this
 ROUTE_OFF_M = 0.35  # further than this from the stretch we drive: re-plan
+TURN_BLOCKED = 0.3  # a turn on the spot the frame saw less than this share of: blocked
+RECOVERY = (  # stuck: these in turn, until a drive moves us again
+    (Action.BACKWARD, 3),
+    (Action.FORWARD, 2),
+    (Action.LEFT, 9),
+    (Action.BACKWARD, 3),
+    (Action.RIGHT, 18),
+    (Action.FORWARD, 2),
+    (Action.LEFT, 9),
+)
+NO_PROGRESS_N = 4  # forward drives along one stretch that brought us less than...
+NO_PROGRESS_M = 0.04  # ...this much nearer its end: stuck (a wall corner holding us)
 BLIND_PX = 30  # fewer floor pixels than this in view: a wall point-blank ahead (blind)
 BLIND_BACK_TICKS = 5  # blind and stuck: back off this far (the view needs floor to fix us)
 BLIND_DRIVE_M = 0.1  # blind: a stretch that would drive on further than this means we are lost
@@ -209,6 +222,8 @@ class TeamAgent(MetricAgent):
         self.stretch: list = []  # the route as (start, end) stretches
         self.stretch_i = 0
         self.collisions = 0
+        self.progress: list = []  # (stretch, metres left) at each forward drive, latest last
+        self.recover_i = 0  # the next recovery (RECOVERY) when stuck
         self.finishing = False
 
     # -- where am I
@@ -232,6 +247,7 @@ class TeamAgent(MetricAgent):
             # wall close up, barely changes and a turn explains it
             backing = was_blind and drives and not turns and bool(action & Action.BACKWARD)
             moved = True
+            turn_blocked = False
             doubt_heading = False
             if drives and ticks > 0 and not backing:
                 change = float(np.mean(np.abs(image16 - self.last_image)))
@@ -263,6 +279,10 @@ class TeamAgent(MetricAgent):
                         pred = (pred[0], pred[1], self.pose[2] + math.radians(turn))
                         if drives and turns and moved and ticks >= 2 and turn * expect > 0:
                             self.learn_arc(abs(math.radians(turn)) / ticks)
+                    if turns and not drives and trust and abs(turn) < TURN_BLOCKED * abs(expect):
+                        # a turn on the spot the frame did not see: a wall holds us
+                        turn_blocked = True
+                        self.track_note += f" turn blocked ({turn:+.1f} of {expect:+.1f} deg)"
             if drives and moved and not was_blind and self.last_feat is not None:
                 # keypoint odometry: the floor keypoints' motion since the last frame; a drive
                 # stopped partway by a wall moves much less than its ticks say
@@ -282,6 +302,10 @@ class TeamAgent(MetricAgent):
                         )
             if drives and ticks > 0:
                 self.stuck = 0 if moved else self.stuck + 1
+                if moved and ticks >= 2:
+                    self.recover_i = 0
+            elif turns and ticks > 0:
+                self.stuck = self.stuck + 1 if turn_blocked else 0
             # low-level orientation: the wall heading's change since the last frame
             if heading is not None and self.last_wall is not None and drives:
                 h0, yaw0 = self.last_wall
@@ -593,8 +617,13 @@ class TeamAgent(MetricAgent):
             self.stuck = 0
             self.collisions += 1  # straighten the route less from now on
             self.route = None
-            self.status = "stuck: backing off and re-planning"
-            return (Action.BACKWARD, BLIND_BACK_TICKS if self.blind() else BACKOFF_TICKS)
+            # recoveries in turn: back off first, then whatever the walls leave us
+            action, ticks = RECOVERY[self.recover_i % len(RECOVERY)]
+            self.recover_i += 1
+            if action == Action.BACKWARD and self.blind():
+                ticks = BLIND_BACK_TICKS
+            self.status = f"stuck: {action.name} {ticks} and re-planning"
+            return (action, ticks)
         d_goal = math.hypot(gx - x, gy - y)
         if d_goal < FINAL_M or (self.finishing and d_goal < FINAL_M * 2):
             self.finishing = True
@@ -612,6 +641,7 @@ class TeamAgent(MetricAgent):
             band = STRETCH_BAND_M * 0.5**self.collisions  # each collision: straighten less
             walls = self.route_walls(self.route)
             self.stretch, self.stretch_i = stretches(points, yaw, gyaw, walls, band), 0
+            self.progress = []
         return self.guard(self.stretch_move())
 
     def stretch_move(self):
@@ -644,8 +674,9 @@ class TeamAgent(MetricAgent):
                 if STRETCH_CENTRE_M < abs(along) < ROUTE_OFF_M:
                     self.status = f"onto the corner ({100 * along:+.1f} cm), {left} stretches left"
                     return straight_move(along)
-            self.status = f"corner: turning {math.degrees(err):+.1f} deg, {left} stretches left"
-            return turn_move(math.degrees(err))
+            if abs(math.degrees(err)) > TICK_DEG * 0.6:
+                self.status = f"corner: turning {math.degrees(err):+.1f} deg, {left} stretches left"
+                return turn_move(math.degrees(err))
         if remaining < STRETCH_CENTRE_M:  # the last stretch's end, short of the goal
             self.status = "end of the route: heading for the goal"
             return self.drive_to(self.goal[:2])
@@ -658,6 +689,16 @@ class TeamAgent(MetricAgent):
             if abs(err) > BACK_TOL and remaining > 0.06:
                 return turn_move(math.degrees(err))
             return (Action.BACKWARD, ticks)
+        self.progress = [p for p in self.progress if p[0] == self.stretch_i][-NO_PROGRESS_N:]
+        self.progress.append((self.stretch_i, remaining))
+        if len(self.progress) > NO_PROGRESS_N and self.progress[0][1] - remaining < NO_PROGRESS_M:
+            # driving on and getting nowhere: a wall's corner holds us (our fixes put us
+            # back each time); back off and straighten the route less
+            self.progress = []
+            self.collisions += 1
+            self.route = None
+            self.status = "no progress along the stretch: backing off and re-planning"
+            return (Action.BACKWARD, BACKOFF_TICKS)
         if abs(err) > STRETCH_ARC_TOL and remaining > 0.08:
             arc = max(1, min(ticks, MAX_ARC, round(abs(err) / self.arc_rad)))
             return (Action.FORWARD | (Action.LEFT if err > 0 else Action.RIGHT), arc)
