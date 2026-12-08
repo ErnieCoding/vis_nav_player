@@ -3,9 +3,11 @@
 Every recorded drive starts at the spawn and logs the action of every tick. So each drive can
 be dead-reckoned: one tick of FORWARD is 3.01 cm, one tick of LEFT/RIGHT 3.44 deg, and the
 turn of each turning tick is measured on the images (rotation fit) since a label can lie.
-Dead reckoning drifts, so the photos become the nodes of a pose graph (one keyframe every
-KEY_EVERY photos) whose edges are measurements, and least squares finds the poses that agree
-best with all of them at once:
+(Drives recorded a photo every few ticks, as on the 51x51 server maze, take their odometry from
+the floor-grid tracker instead: metric_map.track_route_loose.) Dead reckoning drifts, so the
+photos become the nodes of a pose graph (one keyframe every KEY_EVERY photos) whose edges are
+measurements, and least squares (Gauss-Newton, Cauchy loss) finds the poses that agree best
+with all of them at once:
 
   odometry      keyframe to keyframe: the ticks in between, composed
   spawn         each drive's first keyframe is at the spawn
@@ -13,14 +15,15 @@ best with all of them at once:
   loop closure  two keyframes of different drives (or far apart in one) that VLAD says look
                 alike and whose SIFT matches fit a pure rotation stood on the same spot:
                 same position, heading difference = that rotation
+  floor grid    landmarks laid out in the world frame (the 1 m checkerboard, the 0.2 m wall
+                grid): a keyframe whose floor fits one pose near its estimate clearly is
+                observed there (three rounds, each tighter)
 
-A robust loss (soft L1) keeps a wrong loop closure from bending the graph. The solved poses
-then place every photo's floor and wall sightings into an occupancy grid (free and wall cells,
-as in metric_map.classify), and the goal comes from the goal views' geometry
+The robust loss keeps a wrong loop closure from bending the graph. The solved poses then place
+every photo's floor and wall sightings into an occupancy grid (free and wall cells, as in
+metric_map.classify); a drive that still went wrong stands on the other drives' walls and is
+cut (metric_map.consistent_photos). The goal comes from the goal views' geometry
 (metric_map.find_goal). The result is a MetricMap, so the metric controller drives on it.
-
-Unlike approach 5b (metric_map.track_route), no photo is snapped to the floor grid while
-mapping: the pose graph alone decides.
 """
 
 from __future__ import annotations
@@ -45,11 +48,14 @@ from nav.metric_map import (
     SPAWN,
     STILL_DIFF,
     MetricMap,
+    add_counts,
     classify,
+    consistent_photos,
     count_seen,
     find_goal,
     one_tick,
     ticks_per_photo,
+    track_route_loose,
 )
 from nav.place_recognition import make_recognizer
 
@@ -74,6 +80,9 @@ CLOSE_GATES_M = (1.2, 0.5)  # ...and the estimate puts them this close (two roun
 SIGHT_COLOUR = 0.93  # a photo's sightings count if this share of its floor fits its pose...
 SIGHT_LINES = 0.6  # ...and this share of its wall base points stand on grid lines
 ROBUST_C = 3.0  # Cauchy loss scale, in sigmas
+IDLE_TURN_DEG = 1.0  # an IDLE photo turned when the images see this much of a turn
+TWIST_MIN_DEG, TWIST_MAX_DEG = 3.0, 25.0  # a drive's wall-heading change in here: a twist...
+TWIST_AGREE_DEG = 3.0  # ...when the rotation fit measures the same within this
 WALL_MIN_POINTS = 25  # wall base points needed to measure the heading
 
 
@@ -135,7 +144,7 @@ def drive_odometry(job):
     cv2.setNumThreads(1)
     matcher = Matcher()
     out = []
-    prev_diff, prev_feat = None, None
+    prev_diff, prev_feat, prev_heading, twisting = None, None, None, False
     for photo in photos:
         image = read_image(photo)
         diff_image = image.astype(np.int16)
@@ -149,32 +158,61 @@ def drive_odometry(job):
             pose = (0.0, 0.0, 0.0)
             for _ in range(ticks):
                 pose = one_tick(pose, photo.actions)
-            still = prev_diff is not None and float(np.mean(np.abs(diff_image - prev_diff))) < STILL_DIFF
+            still = (
+                prev_diff is not None
+                and float(np.mean(np.abs(diff_image - prev_diff))) < STILL_DIFF
+            )
             if still:
                 pose = (0.0, 0.0, 0.0)
-            elif prev_feat is not None and (turning or drives or ticks > 1):
+            elif prev_feat is not None:
+                # every photo that changed: an IDLE one too (a collision can spin the robot on
+                # for a few ticks after its drive)
                 feat = matcher.features(image)
                 pa, pb = matcher.match(prev_feat, feat)
+                turn, trust = None, False
                 if len(pa) >= 8:
                     turn, explained = rotation_fit(pa, pb)
                     trust = explained >= 12
-                    if trust and not turning:
+                    if trust and drives and not turning:
                         # a drive: a rotation-only fit mistakes nearby points' parallax for a
                         # twist. Measured on 3671 forward photos with truth (75 real twists,
                         # collisions): this rule takes 71, 6 of them false, and misses 10
                         trust = abs(turn) > 3.0 and explained >= 0.4 * len(pa)
-                    if trust:
-                        # rotate the drive's direction too: the turn happened along the way
-                        d = math.hypot(pose[0], pose[1])
-                        t = math.radians(turn)
-                        pose = (d * math.cos(t / 2), d * math.sin(t / 2), t)
+                    elif trust and not turning:
+                        # no move asked for: a turn the images clearly see
+                        trust = abs(turn) > IDLE_TURN_DEG and explained >= 0.4 * len(pa)
+                twist = None
+                if not turning and heading is not None and prev_heading is not None:
+                    # a drive sliding along a wall twists a few degrees a tick, with too few
+                    # matches for the rule above; the wall heading sees the twist: take it when
+                    # the rotation fit agrees, or when the drive is already twisting
+                    change = math.degrees(float(wrap90(heading - prev_heading)))
+                    if TWIST_MIN_DEG < abs(change) < TWIST_MAX_DEG:
+                        if (
+                            turn is not None
+                            and abs(turn) > TWIST_MIN_DEG - 1
+                            and abs(turn - change) < TWIST_AGREE_DEG
+                        ):
+                            twist = (turn + change) / 2
+                        elif turn is None and twisting:
+                            twist = change
+                if not trust and twist is not None:
+                    turn, trust = twist, True
+                twisting = bool(
+                    trust and turn is not None and abs(turn) > TWIST_MIN_DEG and not turning
+                )
+                if trust:
+                    # rotate the drive's direction too: the turn happened along the way
+                    d = math.hypot(pose[0], pose[1])
+                    t = math.radians(turn)
+                    pose = (d * math.cos(t / 2), d * math.sin(t / 2), t)
             delta = pose
         if feat is None:
             feat = matcher.features(image)
         n_drive = ticks * (("FORWARD" in photo.actions) + ("BACKWARD" in photo.actions))
         n_turn = ticks * (("LEFT" in photo.actions) + ("RIGHT" in photo.actions))
         out.append((delta, n_drive, n_turn, heading))
-        prev_diff, prev_feat = diff_image, feat
+        prev_diff, prev_feat, prev_heading = diff_image, feat, heading
     return out
 
 
@@ -328,12 +366,33 @@ class PoseGraph:
             if np.abs(step).max() < 1e-5:
                 break
         cost = float((w * r * r).sum())
-        print(f"  solve: {r0} residuals, cost {cost0:.0f} -> {cost:.0f}, {it + 1} iterations", flush=True)
+        print(
+            f"  solve: {r0} residuals, cost {cost0:.0f} -> {cost:.0f}, {it + 1} iterations",
+            flush=True,
+        )
         return x
 
 
+def loose_odometry(photos: list[Photo], ticks: int):
+    """Drives recorded a photo every few ticks (the 51x51 server maze: 3 or 5, and each photo
+    labelled with its own tick's action only): the labels cannot say how far a photo moved,
+    so the floor-grid tracker's poses give each photo's motion. No wall heading: the tracker
+    already holds the heading to the grid."""
+    cv2.setNumThreads(1)
+    poses, *_ = track_route_loose(photos)
+    out, prev = [], SPAWN
+    for photo, pose in zip(photos, poses):
+        pose = tuple(float(v) for v in pose)
+        n_drive = ticks * (("FORWARD" in photo.actions) + ("BACKWARD" in photo.actions))
+        n_turn = ticks * (("LEFT" in photo.actions) + ("RIGHT" in photo.actions))
+        out.append((between(prev, pose), n_drive, n_turn, None))
+        prev = pose
+    return out
+
+
 def _odometry(job):
-    return drive_odometry(job)
+    photos, ticks = job
+    return loose_odometry(photos, ticks) if ticks > 1 else drive_odometry(job)
 
 
 def _grid_fits(job):
@@ -349,27 +408,31 @@ def _grid_fits(job):
             continue
         fit, _ = refine(tuple(pose), view, xy=xy, yaw_deg=2.0, steps=13, yaw_steps=5)
         colour, lines = fit_shares(fit, view)
-        good = colour == colour and colour >= GRID_COLOUR and (lines != lines or lines >= GRID_LINES)
+        good = (
+            colour == colour and colour >= GRID_COLOUR and (lines != lines or lines >= GRID_LINES)
+        )
         out.append(fit if good and has_edge(view) else None)
     return out
 
 
 def _sightings(job):
-    photos, poses, every = job
+    """Each photo's own sightings (floor near cell centres, wall base points). A photo whose
+    pose does not explain its own floor (odometry through a collision, between keyframes)
+    would put walls in free cells: it sees nothing."""
+    photos, poses = job
     cv2.setNumThreads(1)
-    floor_seen: dict = {}
-    wall_seen: dict = {}
-    skipped = 0
-    for k in range(0, len(photos), every):
-        view = floor_view(read_image(photos[k]))
-        # a photo between keyframes whose pose does not explain its own floor (odometry
-        # through a collision) would put walls in free cells: leave it out
-        colour, lines = fit_shares(tuple(poses[k]), view)
-        if (colour == colour and colour < SIGHT_COLOUR) or (lines == lines and lines < SIGHT_LINES):
-            skipped += 1
-            continue
-        count_seen(floor_seen, wall_seen, view, tuple(poses[k]))
-    return floor_seen, wall_seen, skipped
+    out = []
+    for photo, pose in zip(photos, poses):
+        fs: dict = {}
+        ws: dict = {}
+        view = floor_view(read_image(photo))
+        colour, lines = fit_shares(tuple(pose), view)
+        if not (
+            (colour == colour and colour < SIGHT_COLOUR) or (lines == lines and lines < SIGHT_LINES)
+        ):
+            count_seen(fs, ws, view, tuple(pose))
+        out.append((fs, ws))
+    return out
 
 
 def build_pose_graph_map(data_dir: Path) -> MetricMap:
@@ -483,7 +546,9 @@ def build_pose_graph_map(data_dir: Path) -> MetricMap:
         )
         DEBUG["closures"] = [(keys[a], keys[b], t) for a, b, t, *_ in graph.closures]
         x = graph.solve(x, iterations=60)
-        DEBUG.setdefault("stages", []).append((f"closures {gate_m} m", dict(zip(keys, map(tuple, x)))))
+        DEBUG.setdefault("stages", []).append(
+            (f"closures {gate_m} m", dict(zip(keys, map(tuple, x))))
+        )
     print(f"pose graph: solved with loop closures ({time.time() - t0:.0f} s)", flush=True)
 
     # floor-grid landmarks: the checkerboard (1 m squares) and the wall grid (0.2 m) are laid
@@ -508,7 +573,7 @@ def build_pose_graph_map(data_dir: Path) -> MetricMap:
             f"{xy} m ({time.time() - t0:.0f} s)",
             flush=True,
         )
-        DEBUG["grid"] = [(keys[a[0]], a[1]) for a in graph.anchors[len(anchors):]]
+        DEBUG["grid"] = [(keys[a[0]], a[1]) for a in graph.anchors[len(anchors) :]]
         x = graph.solve(x, iterations=60)
         DEBUG.setdefault("stages", []).append((f"grid {xy} m", dict(zip(keys, map(tuple, x)))))
 
@@ -524,25 +589,29 @@ def build_pose_graph_map(data_dir: Path) -> MetricMap:
                 pose = compose(pose, delta)
             poses[photo.index] = pose
 
+    sightings: list = [None] * len(photos)
+    with ProcessPoolExecutor(len(drives)) as pool:
+        jobs = [(d, poses[[p.index for p in d]]) for d in drives]
+        for drive, part in zip(drives, pool.map(_sightings, jobs)):
+            for p, sight in zip(drive, part):
+                sightings[p.index] = sight
+    skipped = sum(1 for fs, ws in sightings if not fs and not ws)
+    keep = consistent_photos(photos, poses, sightings)
     floor_seen: dict = {}
     wall_seen: dict = {}
-    with ProcessPoolExecutor(len(drives)) as pool:
-        jobs = [(d, poses[[p.index for p in d]], 2) for d in drives]
-        skipped = 0
-        for fs, ws, sk in pool.map(_sightings, jobs):
-            skipped += sk
-            for c, n in fs.items():
-                floor_seen[c] = floor_seen.get(c, 0) + n
-            for c, n in ws.items():
-                wall_seen[c] = wall_seen.get(c, 0) + n
-    free, walls = classify(floor_seen, wall_seen, poses)
+    for i in np.flatnonzero(keep):
+        add_counts(floor_seen, sightings[i][0])
+        add_counts(wall_seen, sightings[i][1])
+    free, walls = classify(floor_seen, wall_seen, poses[keep])
     print(
         f"pose graph: {len(free)} free cells, {len(walls)} wall cells "
-        f"({skipped} photos left out of the grid: their pose does not fit their floor)",
+        f"({skipped} photos left out of the grid: their pose does not fit their floor; "
+        f"{int((~keep).sum())} cut by the cross-drive check)",
         flush=True,
     )
+    kept = [p for p, k in zip(photos, keep) if k]
     goal = find_goal(
-        photos, poses, free, split_goal_photo(data_dir), walls=walls, floor_seen=floor_seen
+        kept, poses[keep], free, split_goal_photo(data_dir), walls=walls, floor_seen=floor_seen
     )
     return MetricMap(
         poses=poses,
