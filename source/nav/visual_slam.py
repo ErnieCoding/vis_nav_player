@@ -68,6 +68,10 @@ TURN_AGREE_DEG = 2.0  # ...and differs from the odometry's turn by more than thi
 SCAN_ODO_MIN = 20  # several ticks a photo: wall base points both photos need for their scans
 SCAN_ODO_TOL_M = 0.02  # ...to pick the motion: a point agrees this close to the previous scan's
 SCAN_ODO_SHARE = 0.5  # ...and the best candidate counts when this share of the scan agrees
+SCAN_TIE, SCAN_AMBIG_M = 0.95, 0.04  # candidates this far apart scoring this close: no pick
+SCAN_LABEL_KEEP = 0.85  # ...then the labels' guess, unless it scores below this share of the best
+SCAN_TWIST_CHECK_DEG = 8.0  # a pick whose turn the wall heading's change is this far from...
+SCAN_TWIST_SHARE = 0.5  # ...an ICP fit from the wall heading's turn counts at this share (and beats it)
 FUNDAMENTAL_MIN = 20  # SIFT matches agreeing with one fundamental matrix: the same place
 GOAL_TOP = 40  # goal search: keyframes checked per goal view (VLAD shortlist)
 GOAL_INLIER_CAP = 60  # a match counts at most this many inliers toward its spot
@@ -170,17 +174,57 @@ def tick_candidates(prev_actions, actions, ticks: int) -> list:
 
 def scan_pick(prev_scan: np.ndarray, scan: np.ndarray, candidates: list):
     """The candidate motion that lays this photo's wall scan best onto the previous photo's
-    (the first of the best: candidates[0] wins ties), or None when the walls cannot tell."""
+    (the first of the best: candidates[0] wins ties), or None when the walls cannot tell; and
+    whether they cannot tell the distance: candidates SCAN_AMBIG_M apart score within
+    SCAN_TIE of the best (a corridor's side walls only: on eval-21-7 these picks stood still
+    while the robot drove 15 cm; a scan laid on itself scores a few points more). Then
+    candidates[0] (the labels' guess) unless it scores below SCAN_LABEL_KEEP of the best."""
     if len(prev_scan) < SCAN_ODO_MIN or len(scan) < SCAN_ODO_MIN:
-        return None
+        return None, False
     tree = cKDTree(prev_scan)
-    scores = [
-        int((tree.query(scan_to_world(scan, c))[0] < SCAN_ODO_TOL_M).sum()) for c in candidates
-    ]
+    scores = np.array(
+        [int((tree.query(scan_to_world(scan, c))[0] < SCAN_ODO_TOL_M).sum()) for c in candidates]
+    )
     best = int(np.argmax(scores))
     if scores[best] < SCAN_ODO_SHARE * len(scan):
+        return None, False
+    ties = np.flatnonzero(scores >= SCAN_TIE * scores[best])
+    xy = np.array([candidates[i][:2] for i in ties])
+    ambiguous = len(ties) > 1 and float(np.ptp(np.hypot(*(xy - xy[0]).T))) > SCAN_AMBIG_M
+    if ambiguous and scores[0] >= SCAN_LABEL_KEEP * scores[best]:
+        best = 0
+    return candidates[best], ambiguous
+
+
+def scan_twist(prev_scan: np.ndarray, scan: np.ndarray, delta, change, picked=None):
+    """A collision that twisted the robot (on eval-21-7, 26-48 deg in a photo whose label says
+    FORWARD): no candidate fits, or the wall heading turned SCAN_TWIST_CHECK_DEG away from the
+    pick's turn. ICP of the wall scans from the wall heading's change (known modulo 90 deg) as
+    the turn, about where the robot was or where the label puts it; the best fit, when it lays
+    SCAN_TWIST_SHARE of the scan on the previous one and more of it than the pick does (both
+    counted as scan_pick counts)."""
+    if change is None or len(prev_scan) < SCAN_ODO_MIN or len(scan) < SCAN_ODO_MIN:
         return None
-    return candidates[best]
+    if picked is not None:
+        off = abs(float(wrap90(change - picked[2])))
+        if off < math.radians(SCAN_TWIST_CHECK_DEG):
+            return None
+    tree = cKDTree(prev_scan)
+    best = None
+    for turn in (change, change + math.pi / 2, change - math.pi / 2):
+        for x, y in ((0.0, 0.0), (delta[0], delta[1])):
+            got = scan_match(scan, tree, prev_scan, (x, y, turn))
+            if got is not None and (best is None or got[2] > best[2]):
+                best = got
+    if best is None or best[2] < SCAN_TWIST_SHARE:
+        return None
+
+    def score(c) -> int:
+        return int((tree.query(scan_to_world(scan, c))[0] < SCAN_ODO_TOL_M).sum())
+
+    if picked is not None and score(best[0]) <= score(picked):
+        return None
+    return best[0]
 
 
 def team_odometry(job):
@@ -203,11 +247,20 @@ def team_odometry(job):
     for photo, (delta, n_drive, n_turn, heading) in zip(photos, rows, strict=True):
         image = read_image(photo) if ticks > 1 else None
         scan = wall_scan(floor_view(image)) if ticks > 1 else None
-        picked = None
+        picked, ambiguous = None, False
         if ticks > 1 and prev_scan is not None:
-            picked = scan_pick(
+            picked, ambiguous = scan_pick(
                 prev_scan, scan, [delta] + tick_candidates(prev_actions, photo.actions, ticks)
             )
+        if ticks > 1 and prev_scan is not None:
+            change = (
+                None
+                if heading is None or prev_heading is None
+                else float(wrap90(heading - prev_heading))
+            )
+            twist = scan_twist(prev_scan, scan, delta, change, picked)
+            if twist is not None:
+                picked, ambiguous = twist, False
         if picked is not None:
             delta = picked
         elif heading is not None and prev_heading is not None:
@@ -221,18 +274,18 @@ def team_odometry(job):
                 delta = (sign * d * math.cos(change / 2), sign * d * math.sin(change / 2), change)
         prev_heading = heading
         feat = matcher.features(image) if ticks > 1 else None
-        claimed = math.hypot(delta[0], delta[1])
         # one tick a photo: the ticks measure the distance (the floor keypoints' shortest
         # motion reads short too often: against approach 5's map of 7334034f4eb3 the ticks
         # are 0.998 of the true distance, the keypoint check made them 0.950, flagging 213
         # full drives as stopped by a wall; only 5 of 5244 drive photos were). Several ticks a
         # photo, no walls to pick by: the floor measures it
-        if picked is None and prev is not None and n_drive and claimed > 0 and ticks > 1:
+        if (picked is None or ambiguous) and prev is not None and n_drive and ticks > 1:
             measured, _ = keypoint_motion(matcher, prev, feat)
             if measured is not None:
                 d = math.hypot(measured[0], measured[1])
                 if d < 0.04 * ticks + 0.02:
-                    sign = 1.0 if delta[0] >= 0 else -1.0
+                    back = "BACKWARD" in photo.actions and "FORWARD" not in photo.actions
+                    sign = -1.0 if delta[0] < 0 or (delta[0] == 0 and back) else 1.0
                     t = delta[2]
                     delta = (sign * d * math.cos(t / 2), sign * d * math.sin(t / 2), t)
         out.append((delta, n_drive, n_turn, heading))
