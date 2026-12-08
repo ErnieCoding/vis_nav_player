@@ -125,6 +125,8 @@ def run_once(
                 perr = math.hypot(ax - x, ay - y)
                 yerr = abs(math.degrees((ayaw - yaw + math.pi) % (2 * math.pi) - math.pi))
                 pose_errs.append((perr, yerr))
+            else:
+                perr = yerr = None
             if error is not None:
                 errors.append(error)
             log.append(
@@ -139,6 +141,10 @@ def run_once(
                     "move": "WAIT" if ticks <= 0 else f"{Action(int(action)).name} x{ticks}",
                     "lm_status": getattr(getattr(agent, "lm", None), "status", ""),
                     "nav_status": getattr(agent, "status", ""),
+                    "agent_pose": getattr(agent, "pose", None) and [round(v, 3) for v in agent.pose],
+                    "perr_cm": None if perr is None else round(100 * perr, 1),
+                    "yerr_deg": None if yerr is None else round(yerr, 1),
+                    "track": getattr(agent, "track_note", ""),
                 }
             )
         if handover is None and getattr(agent, "mode", None) == "last_metre":

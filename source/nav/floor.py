@@ -150,3 +150,25 @@ def refine(
         span = span * 2 / (np.array(counts) - 1)
     share = float(agreement(best[None], view)[0]) / len(view)
     return (float(best[0]), float(best[1]), float(best[2])), share
+
+
+def fit_shares(pose, view: FloorView) -> tuple[float, float]:
+    """How well ``pose`` explains the frame: the share of floor pixels with the right colour,
+    and the share of wall base points on a grid line (within WALL_TOL). NaN where the frame
+    has too few of either to say."""
+    x, y, yaw = pose
+    c, s = math.cos(yaw), math.sin(yaw)
+    colour = float("nan")
+    if len(view) >= 50:
+        wx = x + view.z * c + view.x * s
+        wy = y + view.z * s - view.x * c
+        odd = (np.floor(wx / SQUARE) + np.floor(wy / SQUARE)) % 2 == 1
+        colour = float((odd == view.blue).mean())
+    lines = float("nan")
+    if len(view.wall_x) >= 20:
+        bx = x + view.wall_z * c + view.wall_x * s
+        by = y + view.wall_z * s - view.wall_x * c
+        rx, ry = (bx - EDGE) / CELL_M, (by - EDGE) / CELL_M
+        off = np.minimum(np.abs(rx - np.round(rx)), np.abs(ry - np.round(ry))) * CELL_M
+        lines = float((off < WALL_TOL).mean())
+    return colour, lines
