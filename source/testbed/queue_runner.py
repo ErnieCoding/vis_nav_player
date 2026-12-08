@@ -35,6 +35,7 @@ env = dict(
     OPENBLAS_NUM_THREADS=threads,
     MKL_NUM_THREADS=threads,
     CHALLENGE_THREADS=threads,
+    PYTHONIOENCODING="utf-8",  # the SDK's result panel prints a '≤' (cp1252 has none)
 )
 while not (qdir / "STOP").exists():
     jobs = [line.strip() for line in queue.read_text().splitlines()] if queue.exists() else []
