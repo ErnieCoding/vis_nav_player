@@ -174,9 +174,6 @@ SEEN_PARTS_M, SEEN_PARTS_DEG = 0.05, 3.0  # ...laid onto each other (ICP) move t
 # (on 7334034f4eb3 the top corridor's link joined parts 11 cm apart there: we backed into a wall)
 GOAL_KEY_M = 0.3  # the route ends at a keyframe this close to the goal
 FINAL_M = 0.3  # this close to the goal: onto it directly
-CORNER_TURN_TICKS = 20  # corners in turns of at most this many ticks (69 deg; the camera sees
-# 120 deg): each measured, where one past 100 deg is not (on tick-21-11 a 171 deg one of 50
-# ticks went unmeasured, then a twist check reoriented us 131 deg the wrong way)
 GOAL_TURN_TICKS = 12  # the goal heading in turns of at most this many ticks, each measured
 # (on tick-21-11 one of 38 ticks, unmeasured, came out 23 deg short: 0 points)
 FACE_GOAL_DEG = 4.0  # at the goal: turn when further off its heading than this (a tick is
@@ -832,8 +829,7 @@ class TeamAgent(MetricAgent):
                     return straight_move(along)
             if abs(math.degrees(err)) > TICK_DEG * 0.6:
                 self.status = f"corner: turning {math.degrees(err):+.1f} deg, {left} stretches left"
-                action, ticks = turn_move(math.degrees(err))
-                return (action, min(ticks, CORNER_TURN_TICKS))
+                return turn_move(math.degrees(err))
         if remaining < STRETCH_CENTRE_M:  # the last stretch's end, short of the goal
             self.status = "end of the route: heading for the goal"
             return self.drive_to(self.goal[:2])
