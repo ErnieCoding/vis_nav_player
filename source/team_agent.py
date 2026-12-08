@@ -131,11 +131,13 @@ TWIST_TRUST = math.radians(30)  # a twist the walls measure smaller than this is
 # a bigger one may be a quarter turn the other way (on the testbed's runs the walls measured the
 # true turn, modulo 90 deg, in 217 of 234 twists, the prediction in 13; it was the measured turn
 # itself in all of those under 30 deg; wall contacts turn us, even 20-60 deg on one drive)
-STRETCH_BAND_M = 0.06  # a stretch passes this close to the route keyframes it skips...
+STRETCH_BAND_M = 0.15  # a stretch passes this close to the route keyframes it skips...
 STRETCH_BACK_M = 0.04  # ...none of them this far back against its direction...
 STRETCH_MAX_M = 2.5  # ...is at most this long...
-CLEAR_M = 0.03  # ...and keeps this far from every wall base the route's keyframes saw
+CLEAR_M = 0.07  # ...and keeps this far from every wall base the route's keyframes saw (the
+# robot: in the simulator it stops 6 cm short of a wall; at 3 cm stretches cut corners we hit)
 WALL_SEEN_M = 0.8  # (wall bases seen this close: further ones are too rough)
+WALL_NEAR_M = 0.3  # ...by the keyframes (of its part) this close to a route keyframe
 STRETCH_BAND_MIN_M = 0.03  # each collision halves the band, down to this
 STALLS_TIGHT, STALL_SPOT_M = 2, 0.3  # ...unless we stalled this often this close together
 STRETCH_ALIGNED = math.radians(30)  # heading this close to a stretch's direction: drive it...
@@ -1117,9 +1119,17 @@ class TeamAgent(MetricAgent):
         return route[::-1]
 
     def route_walls(self, route: list[int]) -> np.ndarray:
-        """The wall bases the route's keyframes saw within WALL_SEEN_M (map frame)."""
-        pts = []
+        """The wall bases within WALL_SEEN_M of the keyframes the route's keyframes stand
+        within WALL_NEAR_M of, of their own part (map frame): the route's own keyframes miss
+        corners they drove past (on d86a8f47a756 a stretch cut a junction's corner 1 cm off
+        walls other keyframes there saw, and we hit it in most runs)."""
+        keys = set()
+        tree = cKDTree(self.key_pose[:, :2])
         for k in route:
+            near = tree.query_ball_point(self.key_pose[k, :2], WALL_NEAR_M)
+            keys.update(j for j in near if self.key_route[j] == self.key_route[k])
+        pts = []
+        for k in sorted(keys):
             here = self.key_pose[k, :2]
             scan = self.key_scan(k)
             pts.append(scan[np.hypot(*(scan - here).T) < WALL_SEEN_M])
