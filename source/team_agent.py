@@ -113,10 +113,10 @@ REORIENT_GAIN = 0.1  # ...and this much better than the believed heading's
 REORIENT_CONFIRM = math.radians(60)  # a bigger one needs the views to agree (looks_like)...
 REORIENT_LOOKS = 12  # ...this many SIFT matches on one fundamental matrix, and more than here
 REORIENT_MOVE_M = 0.25  # ...and a reorientation whose wall fit moves us further is not one
-FORCED_MAX = math.radians(75)  # a twist in doubt re-orients us at most this far, and only to a
-# heading whose scan fits strictly better than ours (on the server such re-orientations turned
-# us -166 and -103 deg on equal fits, 1.00 vs 1.00, and +105 deg on a worse one, 0.75 vs 0.81:
-# 7334034f4eb3 checked in 1 stretch from the goal 90 deg off)
+FORCED_MAX = math.radians(75)  # a twist in doubt turns us at most this far from the heading
+# before it, and only to a heading whose scan fits strictly better than the measured one (on the
+# server such re-orientations turned us -166 and -103 deg on equal fits, 1.00 vs 1.00, and +105
+# deg on a worse one, 0.75 vs 0.81: 7334034f4eb3 checked in 1 stretch from the goal 90 deg off)
 CHECKIN_FIX_TICKS = 30  # check in only with a goal-view fix this recent...
 CHECKIN_TRIES = 3  # ...unless this many looks around the goal found none...
 CHECKIN_LOST = 30  # ...and only after this many steps without a keyframe fix (on
@@ -126,7 +126,11 @@ LOOK_AROUND_TICKS = 26  # a look around: a quarter turn
 REORIENT_TIE = 0.1  # headings whose scans match this close to the best are told apart by the views:
 LOOK_NEAR_M, LOOK_FACING = 0.6, math.radians(40)  # keyframes this close, facing within this,
 LOOK_KEYS = 4  # ...the nearest this many
-TWIST_SURE = math.radians(12)  # a twist this far from the prediction is believed outright
+TWIST_SURE = math.radians(12)  # an arc's walls this close to the prediction calibrate it
+TWIST_TRUST = math.radians(30)  # a twist the walls measure smaller than this is believed outright;
+# a bigger one may be a quarter turn the other way (on the testbed's runs the walls measured the
+# true turn, modulo 90 deg, in 217 of 234 twists, the prediction in 13; it was the measured turn
+# itself in all of those under 30 deg; wall contacts turn us, even 20-60 deg on one drive)
 STRETCH_BAND_M = 0.06  # a stretch passes this close to the route keyframes it skips...
 STRETCH_BACK_M = 0.04  # ...none of them this far back against its direction...
 STRETCH_MAX_M = 2.5  # ...is at most this long...
@@ -294,6 +298,7 @@ class TeamAgent(MetricAgent):
         self.view = floor_view(obs.image)  # the controller's low-level wall check
         heading = wall_heading(self.view)
         doubt_heading = False
+        twist_from = self.pose[2]
         if self.last_step is not None and self.last_move:
             action, _ = self.last_move
             ticks = obs.step - self.last_step
@@ -393,12 +398,11 @@ class TeamAgent(MetricAgent):
                         )
                         moved_m = math.hypot(pred[0] - self.pose[0], pred[1] - self.pose[1])
                         self.var += (0.5 * moved_m) ** 2  # a twist: the distance is in doubt
-                        if gap <= TWIST_SURE:
-                            pred = (pred[0], pred[1], self.pose[2] + measured)
-                        else:
-                            # the wall heading repeats every 90 deg: a big twist may be this
-                            # one or a quarter turn more; the scan and the views decide
-                            doubt_heading = True
+                        # the walls measured the turn (a wall contact twisted us); the
+                        # wall heading repeats every 90 deg: a big twist may be a quarter
+                        # turn the other way, which the scan and the views decide
+                        pred = (pred[0], pred[1], self.pose[2] + measured)
+                        doubt_heading = gap > TWIST_SURE and abs(measured) > TWIST_TRUST
             driven = ticks if drives and moved else 0
             turned = ticks if turns else 0
             self.var += (STEP_SIGMA_M * driven) ** 2 + (TURN_SIGMA_M * turned) ** 2
@@ -406,7 +410,7 @@ class TeamAgent(MetricAgent):
         if heading is not None:
             off = float(wrap90(self.pose[2] - heading))
             if doubt_heading:
-                self.reorient(heading, feat, force=True)
+                self.reorient(heading, feat, force=True, around=twist_from)
             elif abs(off) < WALL_SNAP:
                 self.pose = (self.pose[0], self.pose[1], self.pose[2] - off)
             else:
@@ -650,7 +654,7 @@ class TeamAgent(MetricAgent):
         target = np.concatenate([self.key_scan(int(k)) for k in near])
         return target if len(target) >= SCAN_PAIRS else None
 
-    def reorient(self, heading: float, feat, force: bool = False) -> None:
+    def reorient(self, heading: float, feat, force: bool = False, around=None) -> None:
         """The walls say our heading is off by more than WALL_SNAP, or a big twist left it in
         doubt: they fix it modulo 90 deg, so of the four headings they allow, the one whose
         scan lays best onto the nearby keyframes' walls; where the walls fit several equally
@@ -666,7 +670,7 @@ class TeamAgent(MetricAgent):
         found = []
         for k in range(4):
             guess = (self.pose[0], self.pose[1], heading + k * math.pi / 2)
-            if force and abs(wrap(guess[2] - self.pose[2])) > FORCED_MAX:
+            if force and abs(wrap(guess[2] - around)) > FORCED_MAX:
                 continue
             match = scan_match(scan, tree, target, guess)
             if match is not None and match[1] >= SCAN_PAIRS:
