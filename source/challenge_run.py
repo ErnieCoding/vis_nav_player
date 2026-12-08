@@ -35,6 +35,10 @@ import cv2
 import numpy as np
 from vis_nav_sdk import Action, run
 
+# Several runs share the machine: a few OpenCV threads each, not one per core. (numpy's
+# come from OMP_NUM_THREADS / OPENBLAS_NUM_THREADS, which must be set before it starts.)
+cv2.setNumThreads(int(os.environ.get("CHALLENGE_THREADS", "4")))
+
 RESULTS = Path("results") / "challenge_runs"
 FIRST_FRAMES = 40  # decisions whose frame is always kept
 LAST_FRAMES = 300  # ...and the frames of the last this many decisions
