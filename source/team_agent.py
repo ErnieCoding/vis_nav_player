@@ -37,6 +37,7 @@ from __future__ import annotations
 import functools
 import heapq
 import math
+from itertools import pairwise
 from pathlib import Path
 
 import cv2
@@ -105,6 +106,8 @@ SCAN_KEYS = 10  # ...the nearest this many, of the nearest one's drive (drives d
 SCAN_SHARE, SCAN_PAIRS = 0.5, 30  # a scan match counts with this share and number of pairs
 SCAN_SIGMA_PINNED, SCAN_SIGMA_FREE = 0.01, 0.06  # its error along a pinned / a free axis
 SCAN_YAW_GAIN = 0.3  # its heading counts this much when both axes are pinned
+SCAN_DOUBT_AGREE_M = 0.04  # doubted scans whose offsets on pinned axes agree this closely...
+SCAN_DOUBT_STREAK = 3  # ...this many in a row, no keypoint fix among them: believe the walls
 REORIENT_SHARE = 0.6  # a re-orientation needs its scan to match this well...
 REORIENT_GAIN = 0.1  # ...and this much better than the believed heading's
 REORIENT_CONFIRM = math.radians(60)  # a bigger one needs the views to agree (looks_like)...
@@ -155,8 +158,21 @@ BLIND_DRIVE_M = 0.1  # blind: a stretch that would drive on further than this me
 ROUTE_JUMP_M = 0.5  # consecutive keyframes further apart than this are not joined
 LINK_M = 0.12  # keyframes of different drives (or far apart on one) this close are joined...
 LINK_COST = 0.05  # ...at this extra cost (metres)
+SEEN_LINK_M = (0.2, 1.2)  # keyframes this far apart are joined straight across floor the
+# wall scans saw (rays to the wall bases they saw run over free floor)...
+SEEN_CLEAR_M = 0.045  # ...passing this clear of every wall base any keyframe saw (on the
+# testbed's 1-tick maps 2% of such links cross a wall; at 0.08, 0.2%: but then 7334034f4eb3's
+# top corridor, where its drives turned back 50 cm apart, stays unlinked and its plan 1114 ticks)
+SEEN_END_M = 0.1  # ...bar this far from either end (where a keyframe stood: the wall is wrong)
+SEEN_CELL_M = 0.04  # the seen-floor grid's cells
+SEEN_STOP_M = 0.06  # a ray's floor ends this short of its wall base
+SEEN_REP_M = 0.15  # one keyframe per square this size is linked
+SEEN_COST = 0.1  # extra cost (metres) of a link no drive took
+SEEN_DROP_M = 0.15  # a collision this close to a link of our route: the link goes
 GOAL_KEY_M = 0.3  # the route ends at a keyframe this close to the goal
 FINAL_M = 0.3  # this close to the goal: onto it directly
+GOAL_TURN_TICKS = 12  # the goal heading in turns of at most this many ticks, each measured
+# (on tick-21-11 one of 38 ticks, unmeasured, came out 23 deg short: 0 points)
 FACE_GOAL_DEG = 4.0  # at the goal: turn when further off its heading than this (a tick is
 # 3.44 deg: at 2.2 the heading dithered +3.9 / -3.0 on 70594c50463a; 10 deg still scores full)
 ARC_SAMPLES = 15  # the arc turn per tick: the median of this many latest measured arcs
@@ -196,6 +212,7 @@ class TeamAgent(MetricAgent):
         # as close as one tick a photo's do (every KEY_EVERY-th of those drives' photos stood
         # up to 75 cm apart: past ROUTE_JUMP_M, so the drives fell apart and no route was found)
         every = KEY_EVERY if ticks_per_photo(photos) == 1 else 1
+        self.one_tick = ticks_per_photo(photos) == 1
         # parts of drives past a blind step the map's other photos do not vouch for are left
         # out (nav/visual_slam.trusted_photos); parts are routed as drives of their own
         part, trusted = trusted_photos(data_dir, self.map.poses)
@@ -248,6 +265,8 @@ class TeamAgent(MetricAgent):
         self.reorients = 0
         self.last_doubt = None  # the last doubted fix's offset from the prediction
         self.doubt_streak = 0
+        self.scan_doubt = None  # the last doubted scan's offset on its pinned axes
+        self.scan_streak = 0
         self.route: list | None = None
         self.stretch: list = []  # the route as (start, end) stretches
         self.stretch_i = 0
@@ -567,8 +586,28 @@ class TeamAgent(MetricAgent):
         gate = GATE_SIGMAS * np.sqrt(self.var + sig**2) + GATE_FLOOR_M
         off = np.abs(z - est)
         if any(pin and o > g for pin, o, g in zip(pinned, off, gate, strict=True)):
+            signed = np.where(pinned, z - est, 0.0)
+            agree = (
+                self.scan_doubt is not None
+                and float(np.abs(signed - self.scan_doubt).max()) < SCAN_DOUBT_AGREE_M
+            )
+            self.scan_streak = self.scan_streak + 1 if agree else 1
+            self.scan_doubt = signed
+            if self.scan_streak >= SCAN_DOUBT_STREAK and self.since_key >= SCAN_DOUBT_STREAK:
+                # the walls keep saying the same and no keypoints say otherwise: our position
+                # is what is wrong (on eval 31x31 two agreeing doubted keypoint fixes moved us
+                # 29 cm off, and the walls said so for 3000 steps while we pushed into a corner)
+                new = np.where(pinned, z, est)
+                self.pose = (float(new[0]), float(new[1]), yaw)
+                self.var = np.where(pinned, sig**2 + 0.01**2, self.var)
+                self.scan_doubt, self.scan_streak = None, 0
+                self.track_note += (
+                    f" SCAN DOUBTS AGREE: moved {100 * float(np.hypot(*signed)):.0f} cm"
+                )
+                return
             self.track_note += f" doubt scan {100 * off[0]:.0f},{100 * off[1]:.0f} cm"
             return
+        self.scan_doubt, self.scan_streak = None, 0
         use = off <= gate  # a free axis that disagrees is left alone
         gain = np.where(use, self.var / (self.var + sig**2), 0.0)
         new = est + gain * (z - est)
@@ -702,6 +741,7 @@ class TeamAgent(MetricAgent):
             # a wall we cannot see the floor before: the view needs floor to fix our pose)
             self.stuck = 0
             self.collisions += 1  # straighten the route less from now on
+            self.drop_seen()
             self.route = None
             # recoveries in turn: back off first, then whatever the walls leave us
             action, ticks = RECOVERY[self.recover_i % len(RECOVERY)]
@@ -731,6 +771,15 @@ class TeamAgent(MetricAgent):
                 band = max(band, STRETCH_BAND_MIN_M)
             walls = self.route_walls(self.route)
             self.stretch, self.stretch_i = stretches(points, yaw, gyaw, walls, band), 0
+            if any((min(a, b), max(a, b)) in self.seen for a, b in pairwise(self.route)):
+                # the links no drive took shorten the route, not always its ticks (more turns
+                # on eval 31x31): the cheaper of the two plans
+                plain = self.route_to_goal(seen=False)
+                if plain:
+                    pts = np.vstack([self.key_pose[plain, :2], [[gx, gy]]])
+                    other = stretches(pts, yaw, gyaw, self.route_walls(plain), band)
+                    if plan_ticks(other, yaw, gyaw) < plan_ticks(self.stretch, yaw, gyaw):
+                        self.route, self.stretch = plain, other
             self.progress = []
         return self.guard(self.stretch_move())
 
@@ -795,6 +844,7 @@ class TeamAgent(MetricAgent):
                 self.stalls += 1
             else:
                 self.stalls, self.stall_at = 1, (x, y)
+            self.drop_seen()
             self.route = None
             self.status = "no progress along the stretch: backing off and re-planning"
             return (Action.BACKWARD, BACKOFF_TICKS)
@@ -810,6 +860,7 @@ class TeamAgent(MetricAgent):
             action, ticks = move
             if action & Action.FORWARD and ticks * TICK_M > BLIND_DRIVE_M:
                 self.collisions += 1
+                self.drop_seen()
                 self.route = None
                 self.status = "a wall point-blank ahead: backing off and re-planning"
                 return (Action.BACKWARD, BLIND_BACK_TICKS)
@@ -843,7 +894,8 @@ class TeamAgent(MetricAgent):
         err = math.degrees(wrap(gyaw - yaw))
         if abs(err) > FACE_GOAL_DEG:
             self.status = f"at the goal: turning {err:+.1f} deg to the goal heading"
-            return turn_move(err)
+            action, ticks = turn_move(err)
+            return (action, min(ticks, GOAL_TURN_TICKS))
         seen = False  # the goal view, a turn away at most: we stand where it was taken
         if self.last_feat is not None:
             pa, pb = self.matcher.match(self.last_feat, self.goal_feat)
@@ -889,9 +941,85 @@ class TeamAgent(MetricAgent):
                 d = float(np.hypot(*(xy[b] - xy[a]))) + LINK_COST
                 self.graph[a].append((b, d))
                 self.graph[b].append((a, d))
+        self.seen = self.seen_links()
+        for a, b in self.seen:
+            d = float(np.hypot(*(xy[b] - xy[a]))) + LINK_COST + SEEN_COST
+            self.graph[a].append((b, d))
+            self.graph[b].append((a, d))
         self.key_tree = cKDTree(xy)
 
-    def route_to_goal(self) -> list[int]:
+    def seen_links(self) -> set:
+        """Keyframe pairs SEEN_LINK_M apart whose straight line runs over floor the keyframes'
+        wall scans saw free and SEEN_CLEAR_M clear of every wall base they saw: where the
+        exploration turned back short of where another drive turned (it never drove the floor
+        between) the route may cross. Maps with a photo every few ticks: within one part only
+        (their parts lie apart by more: 28% of such links crossed a wall on the testbed)."""
+        xy = self.key_pose[:, :2]
+        scans = [self.key_scan(k) for k in range(len(xy))]
+        walls = np.vstack(scans)
+        if not len(walls):
+            return set()
+        lo = np.minimum(xy.min(0), walls.min(0)) - 0.5
+        hi = np.maximum(xy.max(0), walls.max(0)) + 0.5
+        free = np.zeros(tuple(np.ceil((hi - lo) / SEEN_CELL_M).astype(int) + 1), bool)
+        ts = np.arange(0.0, 1.6, 0.02)
+        for k, scan in enumerate(scans):
+            pts = scan[::2]
+            if not len(pts):
+                continue
+            d = pts - xy[k]
+            r = np.hypot(d[:, 0], d[:, 1])
+            u = d / np.maximum(r, 1e-9)[:, None]
+            ray = (xy[k] + u[:, None, :] * ts[None, :, None])[
+                ts[None, :] < r[:, None] - SEEN_STOP_M
+            ]
+            c = np.floor((ray - lo) / SEEN_CELL_M).astype(int)
+            free[c[:, 0], c[:, 1]] = True
+        tree = cKDTree(walls)
+        reps: dict = {}
+        for k, c in enumerate(np.floor(xy / SEEN_REP_M).astype(int)):
+            reps.setdefault((int(c[0]), int(c[1])), k)
+        rep = np.array(sorted(reps.values()))
+        links = set()
+        for i, j in cKDTree(xy[rep]).query_pairs(SEEN_LINK_M[1]):
+            a, b = sorted((int(rep[i]), int(rep[j])))
+            if not self.one_tick and self.key_route[a] != self.key_route[b]:
+                continue
+            if any(e[0] == b for e in self.graph[a]):
+                continue
+            span = float(np.hypot(*(xy[b] - xy[a])))
+            if span < SEEN_LINK_M[0]:
+                continue
+            s = np.linspace(0.0, span, max(2, int(span / 0.02) + 1))
+            p = xy[a] + (xy[b] - xy[a]) * (s / span)[:, None]
+            c = np.floor((p - lo) / SEEN_CELL_M).astype(int)
+            if not free[c[:, 0], c[:, 1]].all():
+                continue
+            inner = p[(s > SEEN_END_M) & (s < span - SEEN_END_M)]
+            if (
+                len(inner)
+                and np.isfinite(tree.query(inner, distance_upper_bound=SEEN_CLEAR_M)[0]).any()
+            ):
+                continue
+            links.add((a, b))
+        return links
+
+    def drop_seen(self) -> None:
+        """A collision: a link of our route no drive took, that we stand by, is not free."""
+        here = np.array(self.pose[:2])
+        route = self.route or []
+        for a, b in zip(route[:-1], route[1:], strict=True):
+            key = (min(a, b), max(a, b))
+            if (
+                key in self.seen
+                and segment_distance(here, self.key_pose[a, :2], self.key_pose[b, :2]) < SEEN_DROP_M
+            ):
+                self.seen.discard(key)
+                self.graph[a] = [e for e in self.graph[a] if e[0] != b]
+                self.graph[b] = [e for e in self.graph[b] if e[0] != a]
+                self.track_note += f" link {a}-{b} dropped"
+
+    def route_to_goal(self, seen: bool = True) -> list[int]:
         x, y, _ = self.pose
         gx, gy, _ = self.goal
         d0, start = self.key_tree.query((x, y))
@@ -911,6 +1039,8 @@ class TeamAgent(MetricAgent):
                 if total < best_cost:
                     best, best_cost = a, total
             for b, w in self.graph[a]:
+                if not seen and (min(a, b), max(a, b)) in self.seen:
+                    continue
                 if c + w < dist.get(b, math.inf):
                     dist[b] = c + w
                     prev[b] = a
@@ -1058,6 +1188,17 @@ def stretches(
             out.append((points[i].astype(float), points[k].astype(float), sense))
         last = prev.get(last)
     return out[::-1] or [(points[0].astype(float), points[-1].astype(float), 1)]
+
+
+def plan_ticks(stretch: list, yaw: float, goal_yaw: float) -> float:
+    """Stretches' ticks as the oracle counts them: forward, the turns between, the last turn."""
+    ticks, heading = 0.0, yaw
+    for a, b, sense in stretch:
+        facing = math.atan2(b[1] - a[1], b[0] - a[0]) + (0.0 if sense > 0 else math.pi)
+        ticks += abs(wrap(facing - heading)) / TICK_RAD
+        ticks += float(np.hypot(*(b - a))) / TICK_M * (1.0 if sense > 0 else BACK_COST)
+        heading = facing
+    return ticks + abs(wrap(goal_yaw - heading)) / TICK_RAD
 
 
 def segment_distance(p, a, b) -> float:
