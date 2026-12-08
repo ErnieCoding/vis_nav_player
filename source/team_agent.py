@@ -194,6 +194,10 @@ GLOBAL_TOP = 12  # the global search measures the VLAD-best this many keyframes
 GLOBAL_MIN = 10  # ...and believes one this many floor keypoints agree with
 RELOC_CHECK_M = 0.5  # ...outright, unless it moves us further than this: then the walls
 RELOC_SHARE, RELOC_AGREE_M = 0.6, 0.15  # must agree there (this share, ICP moving this little)
+# and not where we believe we are, before this many steps without a keypoint fix (on
+# 70594c50463a, 8 steps without one while the wall scans held us, an 11-inlier fix moved us 3.9 m
+# and we backed into a corner for 2000 steps)
+RELOC_HERE_STEPS = 40
 GOAL_REF_M = 0.5  # within this of the goal, the goal views are the reference when they match
 FACE_TOL_DEG = 1.5  # the final orientation: turn when the goal view says we are further off
 FINAL_TURNS = 3  # ...at most this many times
@@ -499,6 +503,13 @@ class TeamAgent(MetricAgent):
                 # and the walls disagreed for the next 300 steps)
                 if off > RELOC_CHECK_M and not self.walls_agree(pose):
                     self.track_note += f" reloc {100 * off:.0f} cm: walls disagree"
+                    continue
+                if (
+                    off > RELOC_CHECK_M
+                    and self.since_key < RELOC_HERE_STEPS
+                    and self.walls_agree(self.pose)
+                ):
+                    self.track_note += f" reloc {100 * off:.0f} cm: the walls hold us here"
                     continue
                 self.track_note += f" RELOCALIZED {100 * off:.0f} cm {math.degrees(turn):.0f} deg"
                 self.pose = (pose[0], pose[1], yaw + wrap(pose[2] - yaw))
