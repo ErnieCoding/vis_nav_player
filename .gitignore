@@ -22,3 +22,6 @@ vis_nav_player.log
 
 # Misc
 .vscode/
+
+# Frozen branches running on the server (source/testbed/snapshot.py)
+/experiments/
