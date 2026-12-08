@@ -99,6 +99,7 @@ LOST_KEY_AFTER = 8  # ...or without a keypoint fix, whatever the wall scan says 
 # the estimate near where we think we are: on 7334034f4eb3 it kept a wrong one for 4800 ticks)
 DOUBT_AGREE_M = 0.05  # doubted fixes whose offsets from the prediction agree this closely...
 DOUBT_STREAK = 2  # ...this many times in a row: the prediction is what is wrong (a collision)
+DOUBT_CHECK_M = 0.15  # ...unless they move us further and the walls hold us where we are
 SCAN_NEAR_M = 0.8  # the wall scan is matched against the keyframes' scans this close...
 SCAN_KEYS = 10  # ...the nearest this many, of the nearest one's drive (drives disagree a little)
 SCAN_SHARE, SCAN_PAIRS = 0.5, 30  # a scan match counts with this share and number of pairs
@@ -108,6 +109,7 @@ REORIENT_SHARE = 0.6  # a re-orientation needs its scan to match this well...
 REORIENT_GAIN = 0.1  # ...and this much better than the believed heading's
 REORIENT_CONFIRM = math.radians(60)  # a bigger one needs the views to agree (looks_like)...
 REORIENT_LOOKS = 12  # ...this many SIFT matches on one fundamental matrix, and more than here
+REORIENT_MOVE_M = 0.25  # ...and a reorientation whose wall fit moves us further is not one
 CHECKIN_FIX_TICKS = 30  # check in only with a goal-view fix this recent...
 CHECKIN_TRIES = 3  # ...unless this many looks around the goal found none...
 CHECKIN_LOST = 30  # ...and only after this many steps without a keyframe fix (on
@@ -124,6 +126,7 @@ STRETCH_MAX_M = 2.5  # ...is at most this long...
 CLEAR_M = 0.03  # ...and keeps this far from every wall base the route's keyframes saw
 WALL_SEEN_M = 0.8  # (wall bases seen this close: further ones are too rough)
 STRETCH_BAND_MIN_M = 0.03  # each collision halves the band, down to this
+STALLS_TIGHT, STALL_SPOT_M = 2, 0.3  # ...unless we stalled this often this close together
 STRETCH_ALIGNED = math.radians(30)  # heading this close to a stretch's direction: drive it...
 STRETCH_LOOK_M = 0.3  # ...steering for its line this far ahead...
 STRETCH_ARC_TOL = math.radians(2.5)  # ...arcing when further off than this...
@@ -160,6 +163,8 @@ ARC_SAMPLES = 15  # the arc turn per tick: the median of this many latest measur
 ARC_RAD_RANGE = (math.radians(0.8), math.radians(5.0))  # ...kept within this
 GLOBAL_TOP = 12  # the global search measures the VLAD-best this many keyframes
 GLOBAL_MIN = 10  # ...and believes one this many floor keypoints agree with
+RELOC_CHECK_M = 0.5  # ...outright, unless it moves us further than this: then the walls
+RELOC_SHARE, RELOC_AGREE_M = 0.6, 0.15  # must agree there (this share, ICP moving this little)
 GOAL_REF_M = 0.5  # within this of the goal, the goal views are the reference when they match
 FACE_TOL_DEG = 1.5  # the final orientation: turn when the goal view says we are further off
 FINAL_TURNS = 3  # ...at most this many times
@@ -247,6 +252,7 @@ class TeamAgent(MetricAgent):
         self.stretch: list = []  # the route as (start, end) stretches
         self.stretch_i = 0
         self.collisions = 0
+        self.stalls, self.stall_at = 0, None  # no-progress events at one spot
         self.progress: list = []  # (stretch, metres left) at each forward drive, latest last
         self.recover_i = 0  # the next recovery (RECOVERY) when stuck
         self.finishing = False
@@ -455,7 +461,13 @@ class TeamAgent(MetricAgent):
             turn = abs(wrap(pose[2] - yaw))
             gate = GATE_SIGMAS * math.sqrt(float(self.var.max()) + sigma**2) + GATE_FLOOR_M
             if lost and -neg_n >= GLOBAL_MIN:
-                # lost: believe the closest well-supported fix outright
+                # lost: believe the closest well-supported fix outright; a jump further than
+                # RELOC_CHECK_M only when our wall scan lies on the walls there too (the maze
+                # repeats its wall pictures: on 70594c50463a a 40-inlier fix moved us 3.8 m
+                # and the walls disagreed for the next 300 steps)
+                if off > RELOC_CHECK_M and not self.walls_agree(pose):
+                    self.track_note += f" reloc {100 * off:.0f} cm: walls disagree"
+                    continue
                 self.track_note += f" RELOCALIZED {100 * off:.0f} cm {math.degrees(turn):.0f} deg"
                 self.pose = (pose[0], pose[1], yaw + wrap(pose[2] - yaw))
                 self.var = np.full(2, sigma**2)
@@ -489,7 +501,7 @@ class TeamAgent(MetricAgent):
             )
             self.doubt_streak = self.doubt_streak + 1 if agree else 1
             self.last_doubt = offset
-            if self.doubt_streak >= DOUBT_STREAK:
+            if self.doubt_streak >= DOUBT_STREAK and self.walls_prefer(pose):
                 # the fixes keep saying the same: our prediction drifted (a drive a wall
                 # stopped or deflected unseen); believe them
                 self.track_note += f" DOUBTS AGREE: moved {100 * float(np.hypot(*offset)):.0f} cm"
@@ -503,6 +515,35 @@ class TeamAgent(MetricAgent):
             f" doubt fix {100 * math.hypot(pose[0] - x, pose[1] - y):.0f} cm "
             f"{math.degrees(abs(wrap(pose[2] - yaw))):.0f} deg ({-neg_n})"
         )
+
+    def walls_verdict(self, pose) -> bool | None:
+        """Does this frame's wall scan lie on the map's walls at ``pose`` (ICP from it, not
+        straying further than RELOC_AGREE_M)? None: too few wall points to tell."""
+        scan = wall_scan(self.view)
+        target = self.local_target(pose)
+        if len(scan) < SCAN_PAIRS or target is None:
+            return None
+        found = scan_match(scan, cKDTree(target), target, pose)
+        if found is None or found[1] < SCAN_PAIRS:
+            return None
+        fit, _, share, _ = found
+        near = math.hypot(fit[0] - pose[0], fit[1] - pose[1]) < RELOC_AGREE_M
+        return share >= RELOC_SHARE and near
+
+    def walls_agree(self, pose) -> bool:
+        return self.walls_verdict(pose) is True
+
+    def walls_prefer(self, pose) -> bool:
+        """May agreeing doubted fixes move us to ``pose``? Not when it is far and the walls
+        hold us where we believe we are but not there (on eval 31x31 two doubted fixes moved
+        us 29 cm off, into a corner we then backed into for 3000 steps)."""
+        if math.hypot(pose[0] - self.pose[0], pose[1] - self.pose[1]) <= DOUBT_CHECK_M:
+            return True
+        there, here = self.walls_verdict(pose), self.walls_verdict(self.pose)
+        if there is False and here is True:
+            self.track_note += " doubts agree but the walls keep us"
+            return False
+        return True
 
     def scan_fix(self) -> None:
         """The low-level position fix: this frame's wall bases laid onto the nearby keyframes'
@@ -543,10 +584,10 @@ class TeamAgent(MetricAgent):
             f" ({pairs}, {share:.2f})"
         )
 
-    def local_target(self):
-        """The wall bases the keyframes near our estimate saw, in the map's frame (the nearest
-        SCAN_KEYS within SCAN_NEAR_M, of the nearest one's drive), or None."""
-        x, y, _ = self.pose
+    def local_target(self, pose=None):
+        """The wall bases the keyframes near our estimate (or ``pose``) saw, in the map's frame
+        (the nearest SCAN_KEYS within SCAN_NEAR_M, of the nearest one's drive), or None."""
+        x, y, _ = self.pose if pose is None else pose
         d = np.hypot(self.key_pose[:, 0] - x, self.key_pose[:, 1] - y)
         near = np.flatnonzero(d < SCAN_NEAR_M)
         if len(near) < 2:
@@ -594,6 +635,12 @@ class TeamAgent(MetricAgent):
         pose = best[0]
         turn = wrap(pose[2] - self.pose[2])
         if abs(turn) < math.radians(1) and not force:
+            return
+        moved = math.hypot(pose[0] - self.pose[0], pose[1] - self.pose[1])
+        if moved > REORIENT_MOVE_M:
+            # the walls fit that heading only somewhere else: not a heading fix (on
+            # 70594c50463a a +58 deg one moved us 66 cm, and we were lost from there)
+            self.track_note += f" walls say {math.degrees(turn):+.0f} deg {100 * moved:.0f} cm away"
             return
         if abs(turn) > REORIENT_CONFIRM:
             # a corridor's walls fit its reverse, and a lost estimate fits wrong walls: a big
@@ -679,7 +726,9 @@ class TeamAgent(MetricAgent):
             points = np.vstack([self.key_pose[self.route, :2], [[gx, gy]]])
             # each collision: straighten less, down to a floor (on 7334034f4eb3 four collisions
             # from one false twist left 4 mm: 85 stretches, 802 ticks of corner turns)
-            band = max(STRETCH_BAND_M * 0.5**self.collisions, STRETCH_BAND_MIN_M)
+            band = STRETCH_BAND_M * 0.5**self.collisions
+            if self.stalls < STALLS_TIGHT:  # stalled at one spot again and again: no floor
+                band = max(band, STRETCH_BAND_MIN_M)
             walls = self.route_walls(self.route)
             self.stretch, self.stretch_i = stretches(points, yaw, gyaw, walls, band), 0
             self.progress = []
@@ -709,8 +758,10 @@ class TeamAgent(MetricAgent):
         err = wrap(bearing - yaw)
         left = len(self.stretch) - 1 - self.stretch_i
         if abs(wrap(facing - yaw)) > STRETCH_ALIGNED:
-            if self.stretch_i > 0:
-                # a corner: onto it along our travel first
+            if self.stretch_i > 0 and s < STRETCH_CENTRE_M:
+                # a corner (the stretch not yet begun): onto it along our travel first; past
+                # its start we turn for the line instead (on 7334034f4eb3, 30 cm off a
+                # stretch's line, backing to its start and driving on again looped 3000 ticks)
                 along = (a[0] - x) * math.cos(yaw) + (a[1] - y) * math.sin(yaw)
                 if STRETCH_CENTRE_M < abs(along) < ROUTE_OFF_M:
                     self.status = f"onto the corner ({100 * along:+.1f} cm), {left} stretches left"
@@ -737,6 +788,13 @@ class TeamAgent(MetricAgent):
             # back each time); back off and straighten the route less
             self.progress = []
             self.collisions += 1
+            if (
+                self.stall_at is not None
+                and math.hypot(x - self.stall_at[0], y - self.stall_at[1]) < STALL_SPOT_M
+            ):
+                self.stalls += 1
+            else:
+                self.stalls, self.stall_at = 1, (x, y)
             self.route = None
             self.status = "no progress along the stretch: backing off and re-planning"
             return (Action.BACKWARD, BACKOFF_TICKS)
