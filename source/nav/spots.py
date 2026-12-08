@@ -26,7 +26,7 @@ from pathlib import Path
 import networkx as nx
 import numpy as np
 
-from nav.data import Photo
+from nav.data import Photo, write_atomic
 from nav.geometry import rotation_fit
 from nav.matching import Matcher
 
@@ -105,5 +105,5 @@ def load_or_build_spots(
         if cached_stamp == stamp:
             return spots
     spots = build_spots(photos, graph, matcher)
-    path.write_bytes(pickle.dumps((stamp, spots)))
+    write_atomic(path, pickle.dumps((stamp, spots)))
     return spots

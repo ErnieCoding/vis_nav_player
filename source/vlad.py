@@ -12,6 +12,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from nav.data import write_atomic
 from sklearn.cluster import KMeans
 from tqdm import tqdm
 
@@ -85,7 +86,7 @@ class VLADExtractor:
             self.codebook = KMeans(
                 n_clusters=self.n_clusters, n_init=3, max_iter=300, random_state=42
             ).fit(stacked)
-            codebook_file.write_bytes(pickle.dumps(self.codebook))
+            write_atomic(codebook_file, pickle.dumps(self.codebook))
         return np.array([self._vlad(d) for d in tqdm(descriptors, desc="VLAD")])
 
     def extract(self, image: np.ndarray) -> np.ndarray:
@@ -100,7 +101,7 @@ class VLADExtractor:
         described = {
             str(f.path): self.describe(cv2.imread(str(f.path))) for f in tqdm(frames, desc="SIFT")
         }
-        cache_file.write_bytes(pickle.dumps(described))
+        write_atomic(cache_file, pickle.dumps(described))
         return list(described.values())
 
     def _vlad(self, des: np.ndarray | None) -> np.ndarray:

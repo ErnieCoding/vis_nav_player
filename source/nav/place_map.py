@@ -35,6 +35,7 @@ from nav.data import (
     load_photos,
     per_photo,
     split_goal_photo,
+    write_atomic,
 )
 from nav.geometry import MIN_MATCHES, planar_fit, rotation_fit
 from nav.matching import MIN_INLIERS, Matcher
@@ -67,7 +68,7 @@ class PlaceMap:
     def save(self, path: Path) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(pickle.dumps(self))
+        write_atomic(path, pickle.dumps(self))
 
     @staticmethod
     def load(path: Path) -> PlaceMap:

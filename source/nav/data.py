@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +30,16 @@ VIEW_NAMES = ("front", "left", "back", "right")
 # REFERENCE_SPACING ticks; per_photo() converts such a count to a map with other spacing.
 REFERENCE_SPACING = 5
 SPACING_FILE = "ticks_per_photo.txt"  # written by the local recorders (testbed, --local)
+
+
+def write_atomic(path: Path, payload: bytes) -> None:
+    """Write a cache file as a new file renamed into place: never in place, so a file
+    hard-linked into several experiment folders (testbed/snapshot.py) is never changed under
+    the others, and a crash never leaves half a file."""
+    path = Path(path)
+    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
+    tmp.write_bytes(payload)
+    os.replace(tmp, path)
 
 
 @functools.cache
