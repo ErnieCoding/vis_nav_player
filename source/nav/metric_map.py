@@ -47,6 +47,7 @@ WALL_SHARE = 0.25  # ...and wall base points there number less than this share o
 WALL_MIN = 6  # a cell with this many wall base points (and few floor sightings) is a wall
 GOAL_EXPLAINED = 25  # a photo on the goal spot: a goal view matches it as a pure turn this well
 GOAL_STRIDE = 2  # goal search: every this-many-th photo
+STOOD_M = 0.05  # a tracked pose this close to a cell's centre makes the cell free
 WIDE_GAIN = 0.03  # a wide search's pose wins over the small one's by this much floor agreement
 
 
@@ -96,8 +97,27 @@ def one_tick(pose, actions) -> tuple[float, float, float]:
     return x + fwd * TICK_M * math.cos(yaw), y + fwd * TICK_M * math.sin(yaw), yaw
 
 
-def track_route(photos: list[Photo]) -> tuple[np.ndarray, np.ndarray, dict, dict]:
-    """One drive's poses, tick by tick, and what its photos saw (for the cells)."""
+def ticks_per_photo(photos: list[Photo], sample: int = 400) -> int:
+    """How many simulator ticks one recorded photo spans. Most drives record every tick, but
+    one challenge's recording (51x51) kept one photo in 4 ticks, each labelled with one
+    action: its turns measure 13.75 deg a photo instead of 3.44. Measured from the images."""
+    matcher = Matcher()
+    turns = []
+    for a, b in zip(photos[:sample], photos[1:sample]):
+        if b.route != a.route or b.actions not in (("LEFT",), ("RIGHT",)):
+            continue
+        pa, pb = matcher.match(matcher.features(read_image(a)), matcher.features(read_image(b)))
+        turn, explained = rotation_fit(pa, pb)
+        if explained >= 20:
+            turns.append(abs(turn))
+    if len(turns) < 10:
+        return 1
+    return max(1, round(float(np.median(turns)) / math.degrees(TICK_RAD)))
+
+
+def track_route(photos: list[Photo], ticks: int = 1) -> tuple[np.ndarray, np.ndarray, dict, dict]:
+    """One drive's poses, photo by photo, and what its photos saw (for the cells). ``ticks``:
+    simulator ticks per photo (each photo's label held for that many ticks)."""
     cv2.setNumThreads(1)  # one process per drive: no thread pool each on top
     matcher = Matcher()
     poses = np.zeros((len(photos), 3))
@@ -109,7 +129,9 @@ def track_route(photos: list[Photo]) -> tuple[np.ndarray, np.ndarray, dict, dict
     for k, photo in enumerate(photos):
         image = read_image(photo)
         diff_image = image.astype(np.int16)
-        pred = one_tick(pose, photo.actions)  # the label is the tick that led to this photo
+        pred = pose
+        for _ in range(ticks):  # the label is the tick(s) that led to this photo
+            pred = one_tick(pred, photo.actions)
         turning = "LEFT" in photo.actions or "RIGHT" in photo.actions
         drives = "FORWARD" in photo.actions or "BACKWARD" in photo.actions
         if prev_diff is not None and drives:
@@ -139,11 +161,17 @@ def track_route(photos: list[Photo]) -> tuple[np.ndarray, np.ndarray, dict, dict
         # one tick of prediction is off by ~1 cm and a fraction of a degree: a small search
         # (125 poses; measured on maze 21-3 drive 0, 800 photos: 0.66 cm median / 3.4 cm max,
         # heading 0.39 deg median / 4 deg max; 64 ms a photo on a loaded machine vs 157 ms)
-        pose_s, share = refine(pred, view, xy=0.02, yaw_deg=1.5, steps=5)
+        more = ticks - 1  # several ticks a photo: more drift to search
+        pose_s, share = refine(
+            pred, view, xy=0.02 + 0.01 * more, yaw_deg=1.5 + 0.5 * more, steps=5 + 2 * (more > 0)
+        )
         if drives:
             # a collision moves and twists the robot more than one tick of noise: also look
             # wider, and keep it if the floor agrees clearly better
-            pose_w, share_w = refine(pred, view, xy=0.05, yaw_deg=12.0, steps=7, yaw_steps=13)
+            pose_w, share_w = refine(
+                pred, view, xy=0.05 + 0.02 * more, yaw_deg=12.0 + 4 * more, steps=7 + 2 * (more > 0),
+                yaw_steps=13 + 6 * (more > 0),
+            )
             if share_w > share + WIDE_GAIN:
                 pose_s, share = pose_w, share_w
         pose = pose_s
@@ -181,8 +209,12 @@ def classify(floor_seen: dict, wall_seen: dict, poses: np.ndarray) -> tuple[set,
         c for c, n in wall_seen.items() if n >= WALL_MIN and n >= WALL_SHARE * floor_seen.get(c, 0)
     }
     candidates = {c for c, n in floor_seen.items() if n >= SEEN_MIN and c not in walls}
-    # keep what is connected to where the drives start
+    # the robot stood there: free, though the camera never sees the floor under itself (the
+    # spawn cell of one challenge was never looked back at, and nothing connected to it)
     start = cell_of(SPAWN[0], SPAWN[1])
+    stood = np.hypot(*(poses[:, :2] - np.round(poses[:, :2] / CELL) * CELL).T) < STOOD_M
+    candidates |= {cell_of(x, y) for x, y in poses[stood, :2]} - walls
+    candidates.add(start)
     free, todo = set(), [start] if start in candidates else []
     while todo:
         c = todo.pop()
@@ -195,7 +227,7 @@ def classify(floor_seen: dict, wall_seen: dict, poses: np.ndarray) -> tuple[set,
 
 
 def _track(job):
-    return track_route(job)
+    return track_route(*job)
 
 
 GOAL_CAM_H = 0.16  # measured: the goal views' camera stands 0.16 m above the floor (ours 0.21)
@@ -341,14 +373,18 @@ def build_metric_map(data_dir: Path) -> MetricMap:
     photos = load_photos(data_dir)
     routes = sorted({p.route for p in photos})
     jobs = [[p for p in photos if p.route == r] for r in routes]
-    print(f"metric map: tracking {len(photos)} photos on {len(jobs)} drives", flush=True)
+    ticks = ticks_per_photo(photos)
+    print(
+        f"metric map: tracking {len(photos)} photos on {len(jobs)} drives, {ticks} tick(s) a photo",
+        flush=True,
+    )
     track_path = metric_map_file(data_dir).with_name("metric_track.pkl")
     if track_path.exists():
         poses, quality, floor_seen, wall_seen = pickle.loads(track_path.read_bytes())
     else:
         poses_l, quality_l, floor_seen, wall_seen = [], [], {}, {}
         with ProcessPoolExecutor(len(jobs)) as pool:
-            for poses, quality, fs, ws in pool.map(_track, jobs):
+            for poses, quality, fs, ws in pool.map(_track, [(j, ticks) for j in jobs]):
                 poses_l.append(poses)
                 quality_l.append(quality)
                 for c, n in fs.items():
