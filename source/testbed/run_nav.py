@@ -52,6 +52,10 @@ def make_agent(kind: str, data_dir: Path, recognizer: str = "vlad"):
         from metric_agent import MetricAgent
 
         return MetricAgent(data_dir)
+    if kind == "pg":
+        from pg_agent import PoseGraphAgent
+
+        return PoseGraphAgent(data_dir)
     if kind == "semi":
         from semi_auto_agent import SemiAutoAgent
 
@@ -185,7 +189,7 @@ def run_once(
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    p.add_argument("--agent", choices=["nav", "semi", "metric", "baseline"], default="nav")
+    p.add_argument("--agent", choices=["nav", "semi", "metric", "pg", "baseline"], default="nav")
     p.add_argument("--mazes", default="3", help="maze seeds, comma-separated")
     p.add_argument("--size", type=int, default=21, help="cells per side: 21, 31 or 41")
     p.add_argument(
