@@ -30,7 +30,7 @@ import cv2
 import numpy as np
 
 from nav.data import Photo, load_photos, read_image, split_goal_photo, write_atomic
-from nav.floor import floor_view, refine
+from nav.floor import floor_view, has_edge, refine
 from nav.geometry import planar_fit, rotation_fit
 from nav.matching import Matcher
 
@@ -48,6 +48,11 @@ WALL_MIN = 6  # a cell with this many wall base points (and few floor sightings)
 GOAL_EXPLAINED = 25  # a photo on the goal spot: a goal view matches it as a pure turn this well
 GOAL_STRIDE = 2  # goal search: every this-many-th photo
 STOOD_M = 0.05  # a tracked pose this close to a cell's centre makes the cell free
+CHECK_ALL_DRIVES = False  # also cross-check drives recorded every tick (they track well)
+PANEL_M = 0.05  # a robot centre this close to a wall cell's centre stands on its panel
+CONFLICT_WINDOW = 10  # cross-drive check: of this many photos in a row...
+CONFLICT_RUN = 6  # ...this many standing in the other drives' wall cells: the drive went wrong
+CUT_BACK = 40  # ...and is mapped only up to this many photos before that
 WIDE_GAIN = 0.03  # a wide search's pose wins over the small one's by this much floor agreement
 
 
@@ -181,6 +186,91 @@ def track_route(photos: list[Photo], ticks: int = 1) -> tuple[np.ndarray, np.nda
     return poses, quality, floor_seen, wall_seen
 
 
+LOOSE_MAX_TICKS = 5  # a loosely recorded photo spans 3 or 5 ticks: at most 0.15 m + 2 cm search,
+# short of one 0.2 m grid period (6 ticks + 2 cm aliased a whole cell along corridors)
+SNAP_GAIN = 0.05  # a period-wide search's pose replaces the tracked one by this much agreement
+SNAP_LATERAL = 0.04  # ...and only by a shift along the heading (a slip along a corridor)
+LOOSE_VOTE = 0.015  # floor agreement given up for a distance the images' vote rules out
+LOOSE_PRIOR = 0.008  # floor agreement given up per tick of driving away from the labels' guess
+
+
+def track_route_loose(photos: list[Photo]) -> tuple[np.ndarray, np.ndarray, dict, dict]:
+    """``track_route`` for a recording that keeps one photo every few ticks (3 or 5), each
+    labelled only with the action of its own tick: what happened in between is unknown. The
+    turn comes from the images (rotation fit); the distance driven from the floor, trying 0
+    to LOOSE_MAX_TICKS ticks along the heading, the labels' guess winning near-ties."""
+    cv2.setNumThreads(1)
+    matcher = Matcher()
+    poses = np.zeros((len(photos), 3))
+    quality = np.zeros(len(photos))
+    floor_seen: dict = {}
+    wall_seen: dict = {}
+    pose = SPAWN
+    prev_diff, prev_feat, prev_actions = None, None, ()
+    for k, photo in enumerate(photos):
+        image = read_image(photo)
+        diff_image = image.astype(np.int16)
+        view = floor_view(image)
+        feat = matcher.features(image)
+        if prev_diff is None or float(np.mean(np.abs(diff_image - prev_diff))) < STILL_DIFF:
+            pose, share = refine(pose, view, xy=0.015, yaw_deg=1.5, steps=5)
+        else:
+            pa, pb = matcher.match(prev_feat, feat)
+            turn, explained = rotation_fit(pa, pb)
+            # turn hypotheses, each with its search span: a well-explained rotation alone;
+            # otherwise also a weakly explained one, the planar fit's (a collision twists the
+            # robot by up to 10 deg a tick, and few matches survive) and the labels' guess
+            label = ("LEFT" in photo.actions) - ("RIGHT" in photo.actions)
+            if explained >= 12:
+                turns = [(math.radians(turn), 3.0, 5)]
+            else:
+                turns = [(3 * TICK_RAD * label, 14.0, 15)]
+                if explained >= 4:
+                    turns.append((math.radians(turn), 4.0, 5))
+                if len(pa) >= 8:
+                    theta = planar_fit(pa, pb)[0]
+                    turns.append((theta, 4.0, 5))
+            # the labels' guess: a photo labelled FORWARD drove most of its interval
+            if "FORWARD" in photo.actions:
+                guess = 4.0
+            else:
+                guess = 1.5 if "FORWARD" in prev_actions else 0.3
+            # the images' vote: a pure rotation explains nearly all matches only if the
+            # robot stayed put; few explained matches mean it drove (along a corridor the
+            # floor cannot tell 15 cm forward from 5 cm back: one 0.2 m grid period apart)
+            fit_share = explained / len(pa) if len(pa) >= 20 else None
+            best, best_score, share = pose, -1e9, 0.0
+            for dyaw, yaw_span, yaw_steps in turns:
+                yaw = pose[2] + dyaw
+                heading = (pose[2] + yaw) / 2
+                for n in range(LOOSE_MAX_TICKS + 1):
+                    d = n * TICK_M
+                    cand = (pose[0] + d * math.cos(heading), pose[1] + d * math.sin(heading), yaw)
+                    p, sh = refine(
+                        cand, view, xy=0.02, yaw_deg=yaw_span, steps=5, yaw_steps=yaw_steps
+                    )
+                    score = sh - LOOSE_PRIOR * abs(n - guess)
+                    if fit_share is not None and fit_share >= 0.75 and n > 1:
+                        score -= LOOSE_VOTE
+                    if fit_share is not None and fit_share < 0.35 and n == 0:
+                        score -= LOOSE_VOTE
+                    if score > best_score:
+                        best, best_score, share = p, score, sh
+            pose = best
+            if has_edge(view):
+                # a floor square's edge in view: the 1 m checkerboard tells 0.2 m grid
+                # periods apart, so look a whole period around (undoes a slip along a corridor)
+                pose_w, share_w = refine(pose, view, xy=0.24, yaw_deg=2.0, steps=13, yaw_steps=5)
+                dx, dy = pose_w[0] - pose[0], pose_w[1] - pose[1]
+                lateral = abs(-math.sin(pose[2]) * dx + math.cos(pose[2]) * dy)
+                if share_w > share + SNAP_GAIN and lateral < SNAP_LATERAL:
+                    pose, share = pose_w, share_w
+        poses[k], quality[k] = pose, share
+        count_seen(floor_seen, wall_seen, view, pose)
+        prev_diff, prev_feat, prev_actions = diff_image, feat, photo.actions
+    return poses, quality, floor_seen, wall_seen
+
+
 def count_seen(floor_seen: dict, wall_seen: dict, view, pose) -> None:
     """Floor pixels near a cell's centre, and wall base points, by cell."""
     x, y, yaw = pose
@@ -226,8 +316,78 @@ def classify(floor_seen: dict, wall_seen: dict, poses: np.ndarray) -> tuple[set,
     return free, walls
 
 
+def _photo_sightings(job):
+    """Each photo's own sightings (floor near cell centres, wall base points), for the
+    cross-drive check."""
+    photos, poses = job
+    cv2.setNumThreads(1)
+    out = []
+    for photo, pose in zip(photos, poses):
+        fs: dict = {}
+        ws: dict = {}
+        count_seen(fs, ws, floor_view(read_image(photo)), tuple(pose))
+        out.append((fs, ws))
+    return out
+
+
+def add_counts(total: dict, part: dict, sign: int = 1) -> None:
+    for c, n in part.items():
+        total[c] = total.get(c, 0) + sign * n
+
+
+def consistent_photos(photos, poses, sightings) -> np.ndarray:
+    """Which photos to map with: each drive is checked against the map the other drives make.
+    A drive whose tracking went wrong (a collision spun it further than measured, and the
+    floor grid, the same turned by 90 deg, kept agreeing) soon puts the robot on the others'
+    walls, which it cannot be: within PANEL_M of a wall cell's centre (the panel runs through
+    it). The drive whose share of such poses is worst is cut CUT_BACK photos before its first
+    run of them (CONFLICT_RUN of CONFLICT_WINDOW); then the rest are checked again, without
+    it, until none conflicts."""
+    keep = np.ones(len(photos), bool)
+    routes = sorted({p.route for p in photos})
+    while True:
+        total_fs: dict = {}
+        total_ws: dict = {}
+        for i in np.flatnonzero(keep):
+            add_counts(total_fs, sightings[i][0])
+            add_counts(total_ws, sightings[i][1])
+        worst = None
+        for r in routes:
+            idx = [i for i, p in enumerate(photos) if p.route == r and keep[i]]
+            if not idx:
+                continue
+            other_fs, other_ws = dict(total_fs), dict(total_ws)
+            for i in idx:
+                add_counts(other_fs, sightings[i][0], -1)
+                add_counts(other_ws, sightings[i][1], -1)
+            others = keep & np.array([p.route != r for p in photos])
+            _, walls = classify(other_fs, other_ws, poses[others])
+            on_wall = np.zeros(len(idx))
+            for k, i in enumerate(idx):
+                c = cell_of(poses[i, 0], poses[i, 1])
+                if c in walls and math.hypot(poses[i, 0] - c[0] * CELL, poses[i, 1] - c[1] * CELL) < PANEL_M:
+                    on_wall[k] = 1
+            runs = np.convolve(on_wall, np.ones(CONFLICT_WINDOW), "valid")
+            bad = np.flatnonzero(runs >= CONFLICT_RUN)
+            if len(bad):
+                share = float(on_wall[bad[0]:].mean())
+                if worst is None or share > worst[0]:
+                    worst = (share, r, idx, int(bad[0]))
+        if worst is None:
+            return keep
+        share, r, idx, first = worst
+        cut = max(0, first - CUT_BACK)
+        keep[idx[cut:]] = False
+        print(
+            f"metric map: drive {r} stands on the other drives' walls from photo {first} "
+            f"({share:.0%} of the rest): mapping its first {cut} of {len(idx)} photos",
+            flush=True,
+        )
+
+
 def _track(job):
-    return track_route(*job)
+    photos, ticks = job
+    return track_route_loose(photos) if ticks > 1 else track_route(photos)
 
 
 GOAL_CAM_H = 0.16  # measured: the goal views' camera stands 0.16 m above the floor (ours 0.21)
@@ -395,10 +555,27 @@ def build_metric_map(data_dir: Path) -> MetricMap:
         quality = np.concatenate(quality_l)
         track_path.parent.mkdir(parents=True, exist_ok=True)
         write_atomic(track_path, pickle.dumps((poses, quality, floor_seen, wall_seen)))
-    free, walls = classify(floor_seen, wall_seen, poses)
+    if ticks > 1 or CHECK_ALL_DRIVES:
+        # loosely recorded drives can go wrong for good: check them against each other
+        with ProcessPoolExecutor(len(jobs)) as pool:
+            parts = pool.map(_photo_sightings, [(j, poses[[p.index for p in j]]) for j in jobs])
+            sightings = [None] * len(photos)
+            for job, part in zip(jobs, parts):
+                for p, sight in zip(job, part):
+                    sightings[p.index] = sight
+        keep = consistent_photos(photos, poses, sightings)
+        if not keep.all():
+            floor_seen, wall_seen = {}, {}
+            for i in np.flatnonzero(keep):
+                add_counts(floor_seen, sightings[i][0])
+                add_counts(wall_seen, sightings[i][1])
+    else:
+        keep = np.ones(len(photos), bool)
+    free, walls = classify(floor_seen, wall_seen, poses[keep])
     print(f"metric map: {len(free)} free cells, {len(walls)} wall cells", flush=True)
+    kept = [p for p, k in zip(photos, keep) if k]
     goal = find_goal(
-        photos, poses, free, split_goal_photo(data_dir), walls=walls, floor_seen=floor_seen
+        kept, poses[keep], free, split_goal_photo(data_dir), walls=walls, floor_seen=floor_seen
     )
     return MetricMap(
         poses=poses,
