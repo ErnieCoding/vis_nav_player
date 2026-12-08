@@ -121,6 +121,9 @@ BACK_MAX_M = 1.0  # a stretch this short may be driven backward when that saves 
 BACK_COST = 1.15  # ...its ticks counted this much dearer (blind, steered by turns only)
 BACK_TOL = math.radians(5)  # backward: turn on the spot when further off the line than this
 ROUTE_OFF_M = 0.35  # further than this from the stretch we drive: re-plan
+BLIND_PX = 30  # fewer floor pixels than this in view: a wall point-blank ahead (blind)
+BLIND_BACK_TICKS = 5  # blind and stuck: back off this far (the view needs floor to fix us)
+BLIND_DRIVE_M = 0.1  # blind: a stretch that would drive on further than this means we are lost
 ROUTE_JUMP_M = 0.5  # consecutive keyframes further apart than this are not joined
 LINK_M = 0.12  # keyframes of different drives (or far apart on one) this close are joined...
 LINK_COST = 0.05  # ...at this extra cost (metres)
@@ -215,6 +218,7 @@ class TeamAgent(MetricAgent):
         image16 = obs.image.astype(np.int16)
         self.track_note = ""
         feat = self.matcher.features(obs.image)
+        was_blind = self.blind()
         self.view = floor_view(obs.image)  # the controller's low-level wall check
         heading = wall_heading(self.view)
         doubt_heading = False
@@ -223,9 +227,13 @@ class TeamAgent(MetricAgent):
             ticks = obs.step - self.last_step
             drives = bool(action & (Action.FORWARD | Action.BACKWARD))
             turns = bool(action & (Action.LEFT | Action.RIGHT))
+            # backing away from a wall we faced point-blank: the ticks moved us (rammed walls
+            # in the simulator: 120 of 120 backed off 9 cm in 3 ticks), though the frame, all
+            # wall close up, barely changes and a turn explains it
+            backing = was_blind and drives and not turns and bool(action & Action.BACKWARD)
             moved = True
             doubt_heading = False
-            if drives and ticks > 0:
+            if drives and ticks > 0 and not backing:
                 change = float(np.mean(np.abs(image16 - self.last_image)))
                 if change < STILL_DIFF:
                     moved = False
@@ -240,6 +248,7 @@ class TeamAgent(MetricAgent):
                     if (
                         drives
                         and moved
+                        and not backing
                         and planned >= BLOCKED_MIN_M
                         and len(pa) >= BLOCKED_MATCHES
                         and explained >= BLOCKED_SHARE * len(pa)
@@ -254,7 +263,7 @@ class TeamAgent(MetricAgent):
                         pred = (pred[0], pred[1], self.pose[2] + math.radians(turn))
                         if drives and turns and moved and ticks >= 2 and turn * expect > 0:
                             self.learn_arc(abs(math.radians(turn)) / ticks)
-            if drives and moved and self.last_feat is not None:
+            if drives and moved and not was_blind and self.last_feat is not None:
                 # keypoint odometry: the floor keypoints' motion since the last frame; a drive
                 # stopped partway by a wall moves much less than its ticks say
                 rel, n = keypoint_motion(self.matcher, self.last_feat, feat)
@@ -423,9 +432,10 @@ class TeamAgent(MetricAgent):
         sigma, neg_n, pose, k = fixes[0]
         offset = np.array([pose[0] - x, pose[1] - y])
         if abs(wrap(pose[2] - yaw)) <= GATE_RAD:
-            agree = self.last_doubt is not None and float(
-                np.hypot(*(offset - self.last_doubt))
-            ) < DOUBT_AGREE_M
+            agree = (
+                self.last_doubt is not None
+                and float(np.hypot(*(offset - self.last_doubt))) < DOUBT_AGREE_M
+            )
             self.doubt_streak = self.doubt_streak + 1 if agree else 1
             self.last_doubt = offset
             if self.doubt_streak >= DOUBT_STREAK:
@@ -577,16 +587,18 @@ class TeamAgent(MetricAgent):
         word, and check in."""
         x, y, yaw = self.pose
         gx, gy, gyaw = self.goal
-        if self.stuck >= 2:
+        if self.stuck >= 2 or (self.stuck and self.blind()):
+            # stuck, or a drive blocked with a wall point-blank ahead: back off (further from
+            # a wall we cannot see the floor before: the view needs floor to fix our pose)
             self.stuck = 0
             self.collisions += 1  # straighten the route less from now on
             self.route = None
             self.status = "stuck: backing off and re-planning"
-            return (Action.BACKWARD, BACKOFF_TICKS)
+            return (Action.BACKWARD, BLIND_BACK_TICKS if self.blind() else BACKOFF_TICKS)
         d_goal = math.hypot(gx - x, gy - y)
         if d_goal < FINAL_M or (self.finishing and d_goal < FINAL_M * 2):
             self.finishing = True
-            return self.finish()
+            return self.guard(self.last_metre())
         self.finishing = False
         self.mode = "route"
         if not self.on_route():
@@ -595,12 +607,12 @@ class TeamAgent(MetricAgent):
             if not self.route:
                 self.stretch = []
                 self.status = "no route over the keyframes: heading for the goal"
-                return self.drive_to((gx, gy))
+                return self.guard(self.drive_to((gx, gy)))
             points = np.vstack([self.key_pose[self.route, :2], [[gx, gy]]])
             band = STRETCH_BAND_M * 0.5**self.collisions  # each collision: straighten less
             walls = self.route_walls(self.route)
             self.stretch, self.stretch_i = stretches(points, yaw, gyaw, walls, band), 0
-        return self.stretch_move()
+        return self.guard(self.stretch_move())
 
     def stretch_move(self):
         """Drive the route's stretches as the oracle would: straight along each one's line
@@ -651,7 +663,25 @@ class TeamAgent(MetricAgent):
             return (Action.FORWARD | (Action.LEFT if err > 0 else Action.RIGHT), arc)
         return (Action.FORWARD, ticks)
 
-    def finish(self):
+    def guard(self, move):
+        """Blind (a wall point-blank ahead), a drive forward further than BLIND_DRIVE_M means
+        our pose is wrong: back off instead, where the floor shows, and re-plan."""
+        if isinstance(move, tuple) and self.blind():
+            action, ticks = move
+            if action & Action.FORWARD and ticks * TICK_M > BLIND_DRIVE_M:
+                self.collisions += 1
+                self.route = None
+                self.status = "a wall point-blank ahead: backing off and re-planning"
+                return (Action.BACKWARD, BLIND_BACK_TICKS)
+        return move
+
+    def blind(self) -> bool:
+        """No floor in view: a wall stands closer ahead than the nearest floor the camera
+        sees (16 cm)."""
+        view = getattr(self, "view", None)
+        return view is not None and len(view) < BLIND_PX
+
+    def last_metre(self):
         x, y, yaw = self.pose
         gx, gy, gyaw = self.goal
         d = math.hypot(gx - x, gy - y)

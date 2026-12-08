@@ -38,8 +38,10 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from scipy.spatial import cKDTree
 
 from nav.data import load_photos, read_image, split_goal_photo
+from nav.floor import floor_view
 from nav.geometry import CX, CY, FX, rotation_fit
 from nav.matching import Features, Matcher
 from nav.metric_map import MetricMap, cell_of
@@ -49,6 +51,7 @@ from nav.pose_graph import (
     compose,
     drive_odometry,
     fundamental_inliers,
+    one_tick,
     wrap90,
 )
 
@@ -61,8 +64,9 @@ KP_MIN = 6  # keypoints that must agree with a motion
 TICK_TURN_RAD = 0.06  # one LEFT/RIGHT tick
 TURN_SLACK_DEG = 4.0  # a photo's wall-heading change is its turn when under its ticks' worth +this
 TURN_AGREE_DEG = 2.0  # ...and differs from the odometry's turn by more than this
-SHORT_TICK_SHARE = 0.6  # one tick a photo: a drive the floor says went less than this share of its
-# ticks was stopped partway by a wall (measured: 1.0-1.7 cm of 3)
+SCAN_ODO_MIN = 20  # several ticks a photo: wall base points both photos need for their scans
+SCAN_ODO_TOL_M = 0.02  # ...to pick the motion: a point agrees this close to the previous scan's
+SCAN_ODO_SHARE = 0.5  # ...and the best candidate counts when this share of the scan agrees
 FUNDAMENTAL_MIN = 20  # SIFT matches agreeing with one fundamental matrix: the same place
 GOAL_TOP = 40  # goal search: keyframes checked per goal view (VLAD shortlist)
 GOAL_INLIER_CAP = 60  # a match counts at most this many inliers toward its spot
@@ -147,22 +151,65 @@ def keypoint_motion(
     return (float(t[0]), float(t[1]), float(theta)), int(inl.sum())
 
 
+def tick_candidates(prev_actions, actions, ticks: int) -> list:
+    """Several ticks a photo, labelled with one tick's action: the motions its ticks may have
+    made (in the previous photo's frame): some ticks still doing the previous photo's action,
+    then some idle ones, then the rest doing this photo's."""
+    out = []
+    for j in range(ticks + 1):
+        for idle in range(ticks - j + 1):
+            pose = (0.0, 0.0, 0.0)
+            for _ in range(j):
+                pose = one_tick(pose, prev_actions)
+            for _ in range(ticks - j - idle):
+                pose = one_tick(pose, actions)
+            out.append(pose)
+    return out
+
+
+def scan_pick(prev_scan: np.ndarray, scan: np.ndarray, candidates: list):
+    """The candidate motion that lays this photo's wall scan best onto the previous photo's
+    (the first of the best: candidates[0] wins ties), or None when the walls cannot tell."""
+    if len(prev_scan) < SCAN_ODO_MIN or len(scan) < SCAN_ODO_MIN:
+        return None
+    tree = cKDTree(prev_scan)
+    scores = [
+        int((tree.query(scan_to_world(scan, c))[0] < SCAN_ODO_TOL_M).sum()) for c in candidates
+    ]
+    best = int(np.argmax(scores))
+    if scores[best] < SCAN_ODO_SHARE * len(scan):
+        return None
+    return candidates[best]
+
+
 def team_odometry(job):
     """One drive's odometry rows (as nav/pose_graph.drive_odometry: motion, ticks driven,
     ticks turned, wall heading). One tick a photo: the keypoints' turns and the ticks'
     distances (drive_odometry). Several ticks a photo (each labelled with one tick's action):
-    the turn from the keypoints, the distance from the floor keypoints (keypoint_motion) when
-    they measure it, else the labels' guess."""
+    where both photos see walls, the candidate motion (tick_candidates) their wall scans agree
+    with best (scan_pick); elsewhere the turn from the keypoints and the wall heading, the
+    distance from the floor keypoints (keypoint_motion) when they measure it, else the labels'
+    guess. Measured against the answer key (5 ticks a photo, eval-21-7 / eval-31-7): the
+    labels' guess is off by 9 cm at p90, the scan's pick by 1.4 / 0.8 cm."""
     photos, ticks = job
     rows = drive_odometry(job)
     cv2.setNumThreads(1)
     matcher = Matcher()
     out = []
-    prev = None
+    prev = prev_scan = prev_actions = None
     prev_heading = None
     limit = math.radians(math.degrees(TICK_TURN_RAD) * ticks + TURN_SLACK_DEG)
     for photo, (delta, n_drive, n_turn, heading) in zip(photos, rows, strict=True):
-        if heading is not None and prev_heading is not None:
+        image = read_image(photo) if ticks > 1 else None
+        scan = wall_scan(floor_view(image)) if ticks > 1 else None
+        picked = None
+        if ticks > 1 and prev_scan is not None:
+            picked = scan_pick(
+                prev_scan, scan, [delta] + tick_candidates(prev_actions, photo.actions, ticks)
+            )
+        if picked is not None:
+            delta = picked
+        elif heading is not None and prev_heading is not None:
             # low-level orientation: the wall heading's change is the turn (modulo 90 deg, but
             # one photo's turn is far less); several ticks a photo carry one tick's label, so
             # the labels' guess is often several ticks wrong
@@ -172,22 +219,23 @@ def team_odometry(job):
                 sign = 1.0 if delta[0] >= 0 else -1.0
                 delta = (sign * d * math.cos(change / 2), sign * d * math.sin(change / 2), change)
         prev_heading = heading
-        feat = matcher.features(read_image(photo))
+        feat = matcher.features(image) if ticks > 1 else None
         claimed = math.hypot(delta[0], delta[1])
-        if prev is not None and n_drive and claimed > 0:
+        # one tick a photo: the ticks measure the distance (the floor keypoints' shortest
+        # motion reads short too often: against approach 5's map of 7334034f4eb3 the ticks
+        # are 0.998 of the true distance, the keypoint check made them 0.950, flagging 213
+        # full drives as stopped by a wall; only 5 of 5244 drive photos were). Several ticks a
+        # photo, no walls to pick by: the floor measures it
+        if picked is None and prev is not None and n_drive and claimed > 0 and ticks > 1:
             measured, _ = keypoint_motion(matcher, prev, feat)
             if measured is not None:
                 d = math.hypot(measured[0], measured[1])
-                # several ticks a photo: the floor measures the distance; one tick a photo:
-                # the ticks do, unless the floor says a wall stopped the drive partway
-                if (ticks > 1 and d < 0.04 * ticks + 0.02) or (
-                    ticks == 1 and d < SHORT_TICK_SHARE * claimed
-                ):
+                if d < 0.04 * ticks + 0.02:
                     sign = 1.0 if delta[0] >= 0 else -1.0
                     t = delta[2]
                     delta = (sign * d * math.cos(t / 2), sign * d * math.sin(t / 2), t)
         out.append((delta, n_drive, n_turn, heading))
-        prev = feat
+        prev, prev_scan, prev_actions = feat, scan, photo.actions
     return out
 
 
@@ -282,7 +330,6 @@ def scan_goal(ctx: dict, guess):
     lays on well (GOAL_SCAN_SHARE, both axes pinned)."""
     from scipy.spatial import cKDTree
 
-    from nav.floor import floor_view
     from nav.homing import VIEW_TURN
 
     parts = []
