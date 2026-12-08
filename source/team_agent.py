@@ -108,7 +108,10 @@ REORIENT_GAIN = 0.1  # ...and this much better than the believed heading's
 REORIENT_CONFIRM = math.radians(60)  # a bigger one needs the views to agree (looks_like)...
 REORIENT_LOOKS = 12  # ...this many SIFT matches on one fundamental matrix, and more than here
 CHECKIN_FIX_TICKS = 30  # check in only with a goal-view fix this recent...
-CHECKIN_TRIES = 3  # ...unless this many looks around the goal found none
+CHECKIN_TRIES = 3  # ...unless this many looks around the goal found none...
+CHECKIN_LOST = 30  # ...and only after this many steps without a keyframe fix (on
+# 70594c50463a at the goal, 0.3 cm off, nothing matched for 8-18 steps; on 7334034f4eb3 the
+# run that checked in 50 cm off had gone ~900)
 LOOK_AROUND_TICKS = 26  # a look around: a quarter turn
 REORIENT_TIE = 0.1  # headings whose scans match this close to the best are told apart by the views:
 LOOK_NEAR_M, LOOK_FACING = 0.6, math.radians(40)  # keyframes this close, facing within this,
@@ -149,7 +152,8 @@ LINK_M = 0.12  # keyframes of different drives (or far apart on one) this close 
 LINK_COST = 0.05  # ...at this extra cost (metres)
 GOAL_KEY_M = 0.3  # the route ends at a keyframe this close to the goal
 FINAL_M = 0.3  # this close to the goal: onto it directly
-FACE_GOAL_DEG = 2.2  # at the goal: turn when further off its heading than this
+FACE_GOAL_DEG = 4.0  # at the goal: turn when further off its heading than this (a tick is
+# 3.44 deg: at 2.2 the heading dithered +3.9 / -3.0 on 70594c50463a; 10 deg still scores full)
 ARC_SAMPLES = 15  # the arc turn per tick: the median of this many latest measured arcs
 ARC_RAD_RANGE = (math.radians(0.8), math.radians(5.0))  # ...kept within this
 GLOBAL_TOP = 12  # the global search measures the VLAD-best this many keyframes
@@ -786,7 +790,7 @@ class TeamAgent(MetricAgent):
         )
         # sure enough to check in: a goal view fix, or the goal view seen from here, or a
         # keyframe fix just now (on tick-21-11 at the goal only the goal view's turn matched)
-        sure = recent or seen or self.since_key <= 1
+        sure = recent or seen or self.since_key < CHECKIN_LOST
         if not sure and self.checkin_tries < CHECKIN_TRIES:
             # facing the goal heading at the goal, the goal views should match: they do not,
             # so we are not where we think; look around (the global search runs meanwhile)
