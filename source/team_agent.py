@@ -113,6 +113,10 @@ REORIENT_GAIN = 0.1  # ...and this much better than the believed heading's
 REORIENT_CONFIRM = math.radians(60)  # a bigger one needs the views to agree (looks_like)...
 REORIENT_LOOKS = 12  # ...this many SIFT matches on one fundamental matrix, and more than here
 REORIENT_MOVE_M = 0.25  # ...and a reorientation whose wall fit moves us further is not one
+FORCED_MAX = math.radians(75)  # a twist in doubt re-orients us at most this far, and only to a
+# heading whose scan fits strictly better than ours (on the server such re-orientations turned
+# us -166 and -103 deg on equal fits, 1.00 vs 1.00, and +105 deg on a worse one, 0.75 vs 0.81:
+# 7334034f4eb3 checked in 1 stretch from the goal 90 deg off)
 CHECKIN_FIX_TICKS = 30  # check in only with a goal-view fix this recent...
 CHECKIN_TRIES = 3  # ...unless this many looks around the goal found none...
 CHECKIN_LOST = 30  # ...and only after this many steps without a keyframe fix (on
@@ -662,6 +666,8 @@ class TeamAgent(MetricAgent):
         found = []
         for k in range(4):
             guess = (self.pose[0], self.pose[1], heading + k * math.pi / 2)
+            if force and abs(wrap(guess[2] - self.pose[2])) > FORCED_MAX:
+                continue
             match = scan_match(scan, tree, target, guess)
             if match is not None and match[1] >= SCAN_PAIRS:
                 found.append(match)
@@ -676,7 +682,8 @@ class TeamAgent(MetricAgent):
             note = f", views {looks}"
         else:
             best, note = tied[0], ""
-        if best[2] < REORIENT_SHARE or (not force and best[2] < here_share + REORIENT_GAIN):
+        better = best[2] > here_share if force else best[2] >= here_share + REORIENT_GAIN
+        if best[2] < REORIENT_SHARE or not better:
             self.track_note += f" walls disagree ({here_share:.2f})"
             return
         pose = best[0]
