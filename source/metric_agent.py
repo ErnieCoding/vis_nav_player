@@ -110,6 +110,7 @@ class MetricAgent(Agent):
         self.plan_cost = None
         self.replans = 0
         self.recoveries = 0
+        self.arc_rad = ARC_RAD  # an arc tick's turn (the team agent measures it as it drives)
 
     def setup(self, info: SessionInfo) -> None:
         self._reset()
@@ -208,12 +209,12 @@ class MetricAgent(Agent):
             self.path = []  # re-plan from where we really are
 
     @staticmethod
-    def predict(pose, action: Action, ticks: int, moved: bool):
+    def predict(pose, action: Action, ticks: int, moved: bool, arc_rad: float = ARC_RAD):
         x, y, yaw = pose
         fwd = bool(action & Action.FORWARD) - bool(action & Action.BACKWARD)
         turn = bool(action & Action.LEFT) - bool(action & Action.RIGHT)
         if fwd and turn:
-            step_m, step_rad = ARC_M, ARC_RAD * turn * fwd
+            step_m, step_rad = ARC_M, arc_rad * turn * fwd
         else:
             step_m, step_rad = TICK_M, TICK_RAD * turn
         for _ in range(ticks):

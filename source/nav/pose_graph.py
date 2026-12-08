@@ -419,14 +419,14 @@ def _sightings(job):
     """Each photo's own sightings (floor near cell centres, wall base points). A photo whose
     pose does not explain its own floor (odometry through a collision, between keyframes)
     would put walls in free cells: it sees nothing."""
-    photos, poses = job
+    photos, poses, check = job
     cv2.setNumThreads(1)
     out = []
     for photo, pose in zip(photos, poses):
         fs: dict = {}
         ws: dict = {}
         view = floor_view(read_image(photo))
-        colour, lines = fit_shares(tuple(pose), view)
+        colour, lines = fit_shares(tuple(pose), view) if check else (1.0, 1.0)
         if not (
             (colour == colour and colour < SIGHT_COLOUR) or (lines == lines and lines < SIGHT_LINES)
         ):
@@ -435,7 +435,25 @@ def _sightings(job):
     return out
 
 
-def build_pose_graph_map(data_dir: Path) -> MetricMap:
+def fundamental_inliers(points_a: np.ndarray, points_b: np.ndarray) -> int:
+    """SIFT matches agreeing with one fundamental matrix (RANSAC): same place or not."""
+    if len(points_a) < 8:
+        return 0
+    _, mask = cv2.findFundamentalMat(points_a, points_b, cv2.FM_RANSAC, 1.0, 0.99)
+    return 0 if mask is None else int(mask.sum())
+
+
+def build_pose_graph_map(
+    data_dir: Path,
+    odometry_fn=None,
+    grid: bool = True,
+    fit_check: bool = True,
+    closure_ransac: int = 0,
+    goal_finder=None,
+) -> MetricMap:
+    """The pose-graph map (approach 5's defaults). The team approach (nav/visual_slam.py)
+    passes its own odometry, no floor-grid landmarks and no floor-fit check, RANSAC-verified
+    loop closures (``closure_ransac``: fundamental-matrix inliers needed) and its own goal."""
     t0 = time.time()
     data_dir = Path(data_dir)
     photos = load_photos(data_dir)
@@ -443,12 +461,13 @@ def build_pose_graph_map(data_dir: Path) -> MetricMap:
     drives = [[p for p in photos if p.route == r] for r in routes]
     ticks = ticks_per_photo(photos)
     print(f"pose graph: {len(photos)} photos on {len(drives)} drives, {ticks} tick(s) a photo")
-    odo_path = pose_graph_file(data_dir).with_name("pose_graph_odometry.pkl")
+    odo_name = f"odometry_{odometry_fn.__name__}.pkl" if odometry_fn else "pose_graph_odometry.pkl"
+    odo_path = pose_graph_file(data_dir).with_name(odo_name)
     if odo_path.exists():
         odometry = pickle.loads(odo_path.read_bytes())
     else:
         with ProcessPoolExecutor(len(drives)) as pool:
-            odometry = list(pool.map(_odometry, [(d, ticks) for d in drives]))
+            odometry = list(pool.map(odometry_fn or _odometry, [(d, ticks) for d in drives]))
         odo_path.parent.mkdir(parents=True, exist_ok=True)
         write_atomic(odo_path, pickle.dumps(odometry))
     print(f"pose graph: odometry done ({time.time() - t0:.0f} s)", flush=True)
@@ -531,9 +550,12 @@ def build_pose_graph_map(data_dir: Path) -> MetricMap:
                 if (a, b) not in verified:
                     m_a, m_b = matcher.match(features(a), features(b))
                     turn, explained = rotation_fit(m_a, m_b) if len(m_a) >= 8 else (0.0, 0)
-                    verified[(a, b)] = (math.radians(turn), explained, len(m_a))
-                turn, explained, n_matches = verified[(a, b)]
+                    inliers = fundamental_inliers(m_a, m_b) if closure_ransac else 0
+                    verified[(a, b)] = (math.radians(turn), explained, len(m_a), inliers)
+                turn, explained, n_matches, inliers = verified[(a, b)]
                 if explained < CLOSE_EXPLAINED or explained < CLOSE_SHARE * n_matches:
+                    continue
+                if inliers < closure_ransac:
                     continue
                 # rotation_fit(a's points, b's points): b's heading = a's + turn
                 if abs(float(wrap(x[b, 2] - x[a, 2] - turn))) > CLOSE_TURN_GATE:
@@ -559,7 +581,7 @@ def build_pose_graph_map(data_dir: Path) -> MetricMap:
     by_drive = {}
     for node, i in enumerate(keys):
         by_drive.setdefault(photos[i].route, []).append(node)
-    for xy, sigma in GRID_ROUNDS:
+    for xy, sigma in GRID_ROUNDS if grid else ():
         jobs = [([photos[keys[n]] for n in nodes], x[nodes], xy) for nodes in by_drive.values()]
         with ProcessPoolExecutor(len(jobs)) as pool:
             fits = list(pool.map(_grid_fits, jobs))
@@ -591,7 +613,7 @@ def build_pose_graph_map(data_dir: Path) -> MetricMap:
 
     sightings: list = [None] * len(photos)
     with ProcessPoolExecutor(len(drives)) as pool:
-        jobs = [(d, poses[[p.index for p in d]]) for d in drives]
+        jobs = [(d, poses[[p.index for p in d]], fit_check) for d in drives]
         for drive, part in zip(drives, pool.map(_sightings, jobs)):
             for p, sight in zip(drive, part):
                 sightings[p.index] = sight
@@ -610,9 +632,27 @@ def build_pose_graph_map(data_dir: Path) -> MetricMap:
         flush=True,
     )
     kept = [p for p, k in zip(photos, keep) if k]
-    goal = find_goal(
-        kept, poses[keep], free, split_goal_photo(data_dir), walls=walls, floor_seen=floor_seen
-    )
+    if goal_finder is not None:
+        goal = goal_finder(
+            {
+                "data_dir": data_dir,
+                "photos": photos,
+                "poses": poses,
+                "keep": keep,
+                "key_photos": key_photos,
+                "x": x,
+                "recognizer": recognizer,
+                "fingerprints": fingerprints,
+                "matcher": matcher,
+                "features": features,
+                "free": free,
+                "walls": walls,
+            }
+        )
+    else:
+        goal = find_goal(
+            kept, poses[keep], free, split_goal_photo(data_dir), walls=walls, floor_seen=floor_seen
+        )
     return MetricMap(
         poses=poses,
         routes=np.array([p.route for p in photos]),

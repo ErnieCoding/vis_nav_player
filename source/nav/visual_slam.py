@@ -1,0 +1,449 @@
+"""The other team's approach: monocular visual pose-graph SLAM from keypoints (SIFT + VLAD +
+RANSAC), built from the exploration photos; the live side is team_agent.py.
+
+  odometry      photo to photo along each drive: the turn from the keypoints (a rotation fit:
+                SIFT matches explained by one rotation), the distance from the wheel ticks
+                (the action labels). A monocular camera alone has no scale, so the ticks give
+                it, as wheel odometry does for a monocular SLAM. Where the ticks cannot say how
+                far (drives recorded a photo every few ticks, labelled with one tick only: the
+                51x51 maze) the floor gives the scale: see keypoint_motion.
+  orientation   the low-level one: the wall bases a photo sees fix its heading modulo 90 deg
+                (the maze is a grid), a factor on each keyframe; a drive that slides along a
+                wall twists, and the wall heading's change confirms the keypoints' twist
+  loop closure  keyframes VLAD says look alike (shortlist), whose SIFT matches RANSAC accepts
+                (one fundamental matrix: FUNDAMENTAL_MIN inliers) and a pure rotation
+                explains (the same spot): same position, heading difference = that rotation
+  solve         a pose graph over the keyframes, Gauss-Newton with a robust loss
+                (nav/pose_graph.py, without approach 5's floor-grid landmarks)
+  goal          the goal views (front, left, back, right: all taken at the goal) matched the
+                same way (VLAD shortlist, RANSAC, rotation fit) against the keyframes: the
+                spot most of them recognise is the goal; its heading from the rotation fit
+
+The map is a MetricMap (free and wall cells from what each photo's floor and wall bases show
+at its solved pose), so the metric controller plans and drives on it.
+
+Keypoint scale from the floor: a keypoint below the horizon that lies on the floor back-
+projects to one point on it (the camera stands CAM_H above the floor). Keypoints on the lower
+part of a wall back-project too far and make a motion look longer (by CAM_H / (CAM_H - h) for
+a point h above the floor), and SIFT finds few on the plain floor squares; but every height's
+points agree with their own rigid motion, and the floor's is the shortest: of the RANSAC
+motions that enough keypoints agree with, keypoint_motion takes the shortest. Measured against
+the answer key: no bias (ratio 0.996), spread about 15%.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from nav.data import load_photos, read_image, split_goal_photo
+from nav.geometry import CX, CY, FX, rotation_fit
+from nav.matching import Features, Matcher
+from nav.metric_map import MetricMap, cell_of
+from nav.pose_graph import (
+    between,
+    build_pose_graph_map,
+    compose,
+    drive_odometry,
+    fundamental_inliers,
+    wrap90,
+)
+
+CAM_H = 0.21  # our camera's height above the floor (metres)
+GOAL_CAM_H = 0.16  # the goal views' camera
+HORIZON_B = 0.06  # keypoints at least this far below the horizon (ray slope) can be floor
+RANSAC_ITERS = 400
+RANSAC_TOL = 0.01  # metres: a keypoint pair agrees with a floor motion this closely
+KP_MIN = 6  # keypoints that must agree with a motion
+TICK_TURN_RAD = 0.06  # one LEFT/RIGHT tick
+TURN_SLACK_DEG = 4.0  # a photo's wall-heading change is its turn when under its ticks' worth +this
+TURN_AGREE_DEG = 2.0  # ...and differs from the odometry's turn by more than this
+SHORT_TICK_SHARE = 0.6  # one tick a photo: a drive the floor says went less than this share of its
+# ticks was stopped partway by a wall (measured: 1.0-1.7 cm of 3)
+FUNDAMENTAL_MIN = 20  # SIFT matches agreeing with one fundamental matrix: the same place
+GOAL_TOP = 40  # goal search: keyframes checked per goal view (VLAD shortlist)
+GOAL_INLIER_CAP = 60  # a match counts at most this many inliers toward its spot
+GOAL_SPOT_M = 0.3  # keyframes this close together recognise the same spot
+GOAL_FUNDAMENTAL = 12  # a goal view and a keyframe share one fundamental matrix: the same place
+GOAL_AGREE_M = 0.1  # goal measurements this close to their median are kept
+GOAL_SCAN_NEAR_M = 1.0  # the goal views' wall scan is laid onto keyframes this close
+GOAL_SCAN_SHARE = 0.6  # ...and believed when this share of it lies on their walls...
+GOAL_SCAN_PIN = 0.15  # ...and a shift loses this share of its pairs (an all-round scan has
+# many points on walls along the shift)
+GOAL_SCAN_SURE = 0.9  # ...or, pinned or not, when this share of it does
+GOAL_MEASURE_M = 0.4  # keyframes this close to the goal spot measure the goal (keypoints)
+GOAL_MEASURED_MIN = 2  # ...when at least this many photo-view pairs do
+TRACE_M = 0.02  # the path between two photos is sampled this finely for the cells it crosses
+TRACE_JUMP_M = 0.5  # ...unless the photos are this far apart (a jump, not a path)
+
+
+def team_map_file(data_dir: Path) -> Path:
+    return Path("cache") / Path(data_dir).name / "team_slam_map.pkl"
+
+
+def floor_points(points: np.ndarray, cam_h: float = CAM_H) -> tuple[np.ndarray, np.ndarray]:
+    """Keypoints (pixels) back-projected onto the floor: (n, 2) in the robot's frame
+    (forward, left; metres), and which of them are below the horizon enough to be floor."""
+    a = (points[:, 0] - CX) / FX
+    b = (points[:, 1] - CY) / FX
+    ok = b > HORIZON_B
+    z = cam_h / np.where(ok, b, 1.0)
+    return np.stack([z, -a * z], 1), ok
+
+
+def keypoint_motion(
+    matcher: Matcher,
+    ref: Features,
+    cur: Features,
+    ref_h: float = CAM_H,
+    cur_h: float = CAM_H,
+    seed: int = 0,
+):
+    """The current camera's pose in the reference camera's frame (dx forward, dy left,
+    dtheta) from the keypoints below the horizon both share: of the 2D rigid motions (RANSAC
+    hypotheses from two pairs) that KP_MIN or more pairs agree with, the shortest (the
+    floor's; raised points make a motion look longer), refined on its pairs. ``(pose,
+    inliers)``; pose None when no motion has enough support."""
+    pr, pc = matcher.match(ref, cur)
+    if len(pr) < KP_MIN:
+        return None, 0
+    gr, okr = floor_points(pr, ref_h)
+    gc, okc = floor_points(pc, cur_h)
+    ok = okr & okc
+    if ok.sum() < KP_MIN:
+        return None, int(ok.sum())
+    src, dst = gc[ok], gr[ok]
+    n = len(src)
+    rng = np.random.default_rng(seed)
+    i = rng.integers(0, n, RANSAC_ITERS)
+    j = rng.integers(0, n, RANSAC_ITERS)
+    va, vb = src[j] - src[i], dst[j] - dst[i]
+    usable = (i != j) & (np.hypot(va[:, 0], va[:, 1]) > 0.05)
+    if not usable.any():
+        return None, 0
+    i, j, va, vb = i[usable], j[usable], va[usable], vb[usable]
+    th = np.arctan2(vb[:, 1], vb[:, 0]) - np.arctan2(va[:, 1], va[:, 0])
+    c, s = np.cos(th), np.sin(th)
+    tx = dst[i, 0] - (c * src[i, 0] - s * src[i, 1])
+    ty = dst[i, 1] - (s * src[i, 0] + c * src[i, 1])
+    px = c[:, None] * src[None, :, 0] - s[:, None] * src[None, :, 1] + tx[:, None]
+    py = s[:, None] * src[None, :, 0] + c[:, None] * src[None, :, 1] + ty[:, None]
+    agree = np.hypot(px - dst[None, :, 0], py - dst[None, :, 1]) < RANSAC_TOL
+    support = agree.sum(1)
+    good = np.flatnonzero(support >= KP_MIN)
+    if not len(good):
+        return None, int(support.max())
+    k = good[int(np.argmin(np.hypot(tx[good], ty[good])))]
+    inl = agree[k]
+    a, b = src[inl], dst[inl]  # refit on the agreeing pairs (Kabsch, 2D)
+    ma, mb = a.mean(0), b.mean(0)
+    h = (a - ma).T @ (b - mb)
+    theta = math.atan2(h[0, 1] - h[1, 0], h[0, 0] + h[1, 1])
+    r = np.array([[math.cos(theta), -math.sin(theta)], [math.sin(theta), math.cos(theta)]])
+    t = mb - r @ ma
+    return (float(t[0]), float(t[1]), float(theta)), int(inl.sum())
+
+
+def team_odometry(job):
+    """One drive's odometry rows (as nav/pose_graph.drive_odometry: motion, ticks driven,
+    ticks turned, wall heading). One tick a photo: the keypoints' turns and the ticks'
+    distances (drive_odometry). Several ticks a photo (each labelled with one tick's action):
+    the turn from the keypoints, the distance from the floor keypoints (keypoint_motion) when
+    they measure it, else the labels' guess."""
+    photos, ticks = job
+    rows = drive_odometry(job)
+    cv2.setNumThreads(1)
+    matcher = Matcher()
+    out = []
+    prev = None
+    prev_heading = None
+    limit = math.radians(math.degrees(TICK_TURN_RAD) * ticks + TURN_SLACK_DEG)
+    for photo, (delta, n_drive, n_turn, heading) in zip(photos, rows, strict=True):
+        if heading is not None and prev_heading is not None:
+            # low-level orientation: the wall heading's change is the turn (modulo 90 deg, but
+            # one photo's turn is far less); several ticks a photo carry one tick's label, so
+            # the labels' guess is often several ticks wrong
+            change = float(wrap90(heading - prev_heading))
+            if abs(change) <= limit and abs(change - delta[2]) > math.radians(TURN_AGREE_DEG):
+                d = math.hypot(delta[0], delta[1])
+                sign = 1.0 if delta[0] >= 0 else -1.0
+                delta = (sign * d * math.cos(change / 2), sign * d * math.sin(change / 2), change)
+        prev_heading = heading
+        feat = matcher.features(read_image(photo))
+        claimed = math.hypot(delta[0], delta[1])
+        if prev is not None and n_drive and claimed > 0:
+            measured, _ = keypoint_motion(matcher, prev, feat)
+            if measured is not None:
+                d = math.hypot(measured[0], measured[1])
+                # several ticks a photo: the floor measures the distance; one tick a photo:
+                # the ticks do, unless the floor says a wall stopped the drive partway
+                if (ticks > 1 and d < 0.04 * ticks + 0.02) or (
+                    ticks == 1 and d < SHORT_TICK_SHARE * claimed
+                ):
+                    sign = 1.0 if delta[0] >= 0 else -1.0
+                    t = delta[2]
+                    delta = (sign * d * math.cos(t / 2), sign * d * math.sin(t / 2), t)
+        out.append((delta, n_drive, n_turn, heading))
+        prev = feat
+    return out
+
+
+def keypoint_goal(ctx: dict):
+    """The goal pose from the goal views. Where: each view is matched against its VLAD
+    shortlist of keyframes, and RANSAC says which show the same place (one fundamental matrix
+    for GOAL_FUNDAMENTAL or more of their SIFT matches; the goal camera stands lower than
+    ours, so a pure turn does not explain them). The spot whose keyframes (within
+    GOAL_SPOT_M) have the most inliers, the best per view summed, is the goal's. Exactly:
+    every exploration photo within GOAL_MEASURE_M of that spot whose floor keypoints place it
+    relative to a goal view (keypoint_motion: 1-2 cm within 0.4 m) gives the goal pose; their
+    median is it. The map's frame drifts, so the goal is not snapped to a cell centre: it
+    stays where the photos around it see it."""
+    from nav.homing import VIEW_TURN
+
+    x = ctx["x"]
+    recognizer, fingerprints = ctx["recognizer"], ctx["fingerprints"]
+    matcher, features = ctx["matcher"], ctx["features"]
+    views = [matcher.features(v) for v in split_goal_photo(ctx["data_dir"])]
+    found = []  # (inliers, view, keyframe, matches)
+    for k, (image, feat) in enumerate(zip(split_goal_photo(ctx["data_dir"]), views, strict=True)):
+        sim = fingerprints @ recognizer.describe(image)
+        for b in np.argsort(-sim)[:GOAL_TOP]:
+            b = int(b)
+            pa, pb = matcher.match(features(b), feat)
+            if len(pa) < 8:
+                continue
+            inliers = fundamental_inliers(pa, pb)
+            if inliers >= GOAL_FUNDAMENTAL:
+                found.append((inliers, k, b, (pa, pb)))
+    if not found:
+        print("team slam: no keyframe recognises the goal views")
+        return (float(x[0, 0]), float(x[0, 1]), float(x[0, 2]))
+    best_score, best = -1.0, None
+    for _, _, b, _ in found:
+        per_view: dict = {}
+        for e, k, b2, _ in found:
+            if math.hypot(*(x[b2, :2] - x[b, :2])) < GOAL_SPOT_M:
+                per_view[k] = max(per_view.get(k, 0), min(e, GOAL_INLIER_CAP))
+        # the most views first: one view's huge match is more likely a wall texture seen
+        # head-on elsewhere (a plane fits a fundamental matrix many ways) than the goal
+        score = len(per_view) * 1000 + sum(per_view.values())
+        if score > best_score:
+            best_score, best = score, b
+    near = [f for f in found if math.hypot(*(x[f[2], :2] - x[best, :2])) < GOAL_SPOT_M]
+    w = np.array([f[0] for f in near], float)
+    gx = float(w @ x[[f[2] for f in near], 0] / w.sum())
+    gy = float(w @ x[[f[2] for f in near], 1] / w.sum())
+    e, k, b, (pa, pb) = max(near, key=lambda f: f[0])
+    turn, _ = rotation_fit(pa, pb, horizontal_only=True)
+    gyaw = float(x[b, 2] + math.radians(turn) - math.radians(VIEW_TURN[k]))
+    print(
+        f"team slam: goal spot ({gx:.3f}, {gy:.3f}) from {len(near)} matches ({best_score // 1000}"
+        f" views, {best_score % 1000:.0f} inliers capped), heading {math.degrees(gyaw):.1f} deg",
+        flush=True,
+    )
+    # exactly: every photo near the spot that the floor keypoints place
+    photos, poses = ctx["photos"], ctx["poses"]
+    close = np.flatnonzero(np.hypot(poses[:, 0] - gx, poses[:, 1] - gy) < GOAL_MEASURE_M)
+    estimates = []  # (x, y, yaw)
+    for i in close:
+        feat = matcher.features(read_image(photos[int(i)]))
+        for k, view in enumerate(views):
+            rel, _ = keypoint_motion(matcher, view, feat, GOAL_CAM_H, CAM_H)
+            if rel is None:
+                continue
+            # rel: the photo in view k's frame; view k = the goal turned by VIEW_TURN[k]
+            vx, vy, vyaw = compose(tuple(poses[i]), between(rel, (0.0, 0.0, 0.0)))
+            estimates.append((vx, vy, vyaw - math.radians(VIEW_TURN[k])))
+    if len(estimates) >= GOAL_MEASURED_MIN:
+        e = np.array(estimates)
+        mx, my = float(np.median(e[:, 0])), float(np.median(e[:, 1]))
+        keep = np.hypot(e[:, 0] - mx, e[:, 1] - my) < GOAL_AGREE_M
+        e = e[keep] if keep.sum() >= GOAL_MEASURED_MIN else e
+        gx, gy = float(np.median(e[:, 0])), float(np.median(e[:, 1]))
+        gyaw = float(np.angle(np.exp(1j * e[:, 2]).mean()))
+        print(
+            f"team slam: goal measured from {len(e)} photo-view pairs ({len(close)} photos "
+            f"near): ({gx:.3f}, {gy:.3f}), heading {math.degrees(gyaw):.1f} deg",
+            flush=True,
+        )
+    measured = scan_goal(ctx, (gx, gy, gyaw))
+    if measured is not None:
+        gx, gy, gyaw = measured
+    return gx, gy, gyaw
+
+
+def scan_goal(ctx: dict, guess):
+    """The goal pose from the goal views' wall bases: the four views together are a scan all
+    round the goal (the goal camera's height), laid by ICP onto the wall bases the keyframes
+    near ``guess`` saw, from the guess's heading and its three quarter turns. None unless one
+    lays on well (GOAL_SCAN_SHARE, both axes pinned)."""
+    from scipy.spatial import cKDTree
+
+    from nav.floor import floor_view
+    from nav.homing import VIEW_TURN
+
+    parts = []
+    for k, view in enumerate(split_goal_photo(ctx["data_dir"])):
+        scan = wall_scan(floor_view(view, GOAL_CAM_H))
+        c, s_ = math.cos(math.radians(VIEW_TURN[k])), math.sin(math.radians(VIEW_TURN[k]))
+        parts.append(
+            np.stack([c * scan[:, 0] - s_ * scan[:, 1], s_ * scan[:, 0] + c * scan[:, 1]], 1)
+        )
+    scan = np.concatenate(parts)
+    x, key_photos = ctx["x"], ctx["key_photos"]
+    near = np.flatnonzero(np.hypot(x[:, 0] - guess[0], x[:, 1] - guess[1]) < GOAL_SCAN_NEAR_M)
+    if len(scan) < 40 or len(near) < 2:
+        return None
+    # one drive's keyframes: drives disagree by a few centimetres, which thickens the walls
+    routes = np.array([key_photos[int(b)].route for b in near])
+    values, counts = np.unique(routes, return_counts=True)
+    if counts.max() >= 2:
+        near = near[routes == values[np.argmax(counts)]]
+    target = np.concatenate(
+        [
+            scan_to_world(wall_scan(floor_view(read_image(key_photos[int(b)]))), tuple(x[b]))
+            for b in near
+        ]
+    )
+    tree = cKDTree(target)
+    best = None
+    for q in range(4):
+        found = scan_match(
+            scan, tree, target, (guess[0], guess[1], guess[2] + q * math.pi / 2), GOAL_SCAN_PIN
+        )
+        if found is not None and (best is None or found[2] > best[2]):
+            best = found
+    if best is None:
+        return None
+    pose, pairs, share, pinned = best
+    moved = math.hypot(pose[0] - guess[0], pose[1] - guess[1])
+    print(
+        f"team slam: goal views' wall scan: ({pose[0]:.3f}, {pose[1]:.3f}), heading "
+        f"{math.degrees(pose[2]):.1f} deg ({pairs} pairs, share {share:.2f}, pinned {pinned}, "
+        f"{100 * moved:.1f} cm from the guess)",
+        flush=True,
+    )
+    if moved > GOAL_SPOT_M or share < GOAL_SCAN_SHARE:
+        return None
+    if not all(pinned) and share < GOAL_SCAN_SURE:
+        return None
+    return pose
+
+
+def trajectory_cells(photos, poses: np.ndarray) -> tuple[set, set]:
+    """The cells the robot stood on while exploring (every photo's solved pose and the path
+    between consecutive photos, sampled every TRACE_M) and the moves it made between them
+    (both ways). A route over these moves only goes where a drive went."""
+    stood: set = set()
+    moves: set = set()
+    by_route: dict = {}
+    for p in photos:
+        by_route.setdefault(p.route, []).append(p.index)
+    for idx in by_route.values():
+        for a, b in zip(idx, idx[1:], strict=False):
+            (xa, ya), (xb, yb) = poses[a, :2], poses[b, :2]
+            length = math.hypot(xb - xa, yb - ya)
+            if length > TRACE_JUMP_M:
+                continue  # a jump in the solved poses: not a path
+            n = max(1, int(math.ceil(length / TRACE_M)))
+            cells = [cell_of(xa + (xb - xa) * t / n, ya + (yb - ya) * t / n) for t in range(n + 1)]
+            stood.update(cells)
+            for c, d in zip(cells, cells[1:], strict=False):
+                if c == d:
+                    continue
+                if abs(c[0] - d[0]) + abs(c[1] - d[1]) == 1:
+                    moves |= {(c, d), (d, c)}
+                elif abs(c[0] - d[0]) == 1 and abs(c[1] - d[1]) == 1:
+                    for m in ((c[0], d[1]), (d[0], c[1])):  # a corner cut: either way round
+                        if m in stood:
+                            moves |= {(c, m), (m, c), (m, d), (d, m)}
+    return stood, moves
+
+
+def build_team_map(data_dir: Path) -> MetricMap:
+    """The pose-graph map; its free cells are the trajectory's (``trajectory_cells``) and it
+    carries the moves between them (``moves``) for the planner."""
+    m = build_pose_graph_map(
+        data_dir,
+        odometry_fn=team_odometry,
+        grid=False,
+        fit_check=False,
+        closure_ransac=FUNDAMENTAL_MIN,
+        goal_finder=keypoint_goal,
+    )
+    photos = load_photos(data_dir)
+    stood, moves = trajectory_cells(photos, m.poses)
+    goal_cell = m.goal_cell
+    if goal_cell not in stood:  # join the goal to the trajectory cells beside it
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            c = (goal_cell[0] + dx, goal_cell[1] + dy)
+            if c in stood:
+                moves |= {(goal_cell, c), (c, goal_cell)}
+        stood.add(goal_cell)
+    print(
+        f"team slam: {len(stood)} trajectory cells, {len(moves) // 2} moves between them "
+        f"(the free/wall classification had {len(m.free)} free cells)",
+        flush=True,
+    )
+    m.free = stood
+    m.moves = moves
+    return m
+
+
+# -- low-level position: the wall bases as a scan
+
+SCAN_RANGE_M = 1.5  # wall base points this close to the camera form its scan
+SCAN_TOL_M = (0.15, 0.025)  # ICP pairing distance: from this, down to this (by the 10th round)
+SCAN_ROUNDS = 25
+SCAN_SHIFT_M = 0.04  # a converged scan is checked by shifting it this far along each axis...
+SCAN_PINNED = 0.4  # ...an axis is pinned when either shift loses this share of its pairs
+
+
+def wall_scan(view) -> np.ndarray:
+    """The wall base points of a frame (nav/floor.floor_view) within SCAN_RANGE_M, in the
+    robot's frame (forward, left), metres: a laser scan of sorts."""
+    scan = np.stack([view.wall_z, -view.wall_x], 1)
+    return scan[np.hypot(scan[:, 0], scan[:, 1]) < SCAN_RANGE_M]
+
+
+def scan_to_world(scan: np.ndarray, pose) -> np.ndarray:
+    c, s = math.cos(pose[2]), math.sin(pose[2])
+    return np.stack(
+        [pose[0] + c * scan[:, 0] - s * scan[:, 1], pose[1] + s * scan[:, 0] + c * scan[:, 1]], 1
+    )
+
+
+def scan_match(scan: np.ndarray, tree, target: np.ndarray, guess, pin: float = SCAN_PINNED):
+    """ICP: the pose that lays ``scan`` (robot frame) onto ``target`` (world points, in the
+    KD-tree ``tree``), from ``guess``. ``(pose, pairs, share, pinned)``: pinned says per world
+    axis (x, y) whether the walls fix it (a corridor's walls fix only its cross direction).
+    None when the scan does not hold together."""
+    x, y, th = guess
+    ok = None
+    for it in range(SCAN_ROUNDS):
+        p = scan_to_world(scan, (x, y, th))
+        dist, j = tree.query(p)
+        tol = max(SCAN_TOL_M[1], SCAN_TOL_M[0] * (1 - it / 10))
+        ok = dist < tol
+        if ok.sum() < 15:
+            return None
+        a, b = scan[ok], target[j[ok]]
+        ma, mb = a.mean(0), b.mean(0)
+        h = (a - ma).T @ (b - mb)
+        th = math.atan2(h[0, 1] - h[1, 0], h[0, 0] + h[1, 1])
+        c, s = math.cos(th), math.sin(th)
+        x, y = mb - np.array([[c, -s], [s, c]]) @ ma
+    p = scan_to_world(scan, (x, y, th))
+    pairs = int((tree.query(p)[0] < SCAN_TOL_M[1]).sum())
+    pinned = []
+    for axis in (np.array([1.0, 0.0]), np.array([0.0, 1.0])):
+        lost = [
+            1
+            - (tree.query(p + sign * SCAN_SHIFT_M * axis)[0] < SCAN_TOL_M[1]).sum() / max(pairs, 1)
+            for sign in (1, -1)
+        ]
+        pinned.append(min(lost) >= pin)
+    return (float(x), float(y), float(th)), pairs, pairs / len(scan), pinned
