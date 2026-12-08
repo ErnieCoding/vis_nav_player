@@ -35,7 +35,7 @@ from nav.matching import Matcher
 
 TICK_DEG = 3.44  # one LEFT or RIGHT tick turns this much
 TICK_M = 0.03  # one FORWARD tick drives this far
-ALIGNED_DEG = 30.0  # closer than this to lined up: drive (correcting in an arc) instead of turning
+ALIGNED_DEG = 30  # closer than this to lined up: drive (correcting in an arc) instead of turning
 ARC_DEG = 3.0  # between this and ALIGNED_DEG: drive and turn in the same ticks (an arc)
 MIN_EXPLAINED = 8  # a spot photo counts as recognized when the rotation explains this many
 GOOD_EXPLAINED = 20  # ...and this many is good enough to stop trying the other members
