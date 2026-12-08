@@ -53,6 +53,7 @@ from nav.pose_graph import (
     drive_odometry,
     fundamental_inliers,
     one_tick,
+    wrap,
     wrap90,
 )
 
@@ -70,8 +71,15 @@ SCAN_ODO_TOL_M = 0.02  # ...to pick the motion: a point agrees this close to the
 SCAN_ODO_SHARE = 0.5  # ...and the best candidate counts when this share of the scan agrees
 SCAN_TIE, SCAN_AMBIG_M = 0.95, 0.04  # candidates this far apart scoring this close: no pick
 SCAN_LABEL_KEEP = 0.85  # ...then the labels' guess, unless it scores below this share of the best
+TWIST_MAX_M = 0.04  # a twist moves at most this far a tick
+ROT_TWIST_INLIERS = 6  # a keypoint-witnessed twist: the rotation fit explains this many...
+ROT_AGREE_DEG = 8.0  # ...its turn agrees with the walls' (modulo 90 deg) this closely...
+ROT_TWIST_DEG = 15.0  # ...and differs from the pick's by this much
+ROT_TWIST_DRIVE_M = 0.05  # with no ICP fit, the twist's drive (on 70594c50463a: 4-6 cm)
 SCAN_TWIST_CHECK_DEG = 8.0  # a pick whose turn the wall heading's change is this far from...
-SCAN_TWIST_SHARE = 0.5  # ...an ICP fit from the wall heading's turn counts at this share (and beats it)
+SCAN_TWIST_SHARE = (
+    0.5  # ...an ICP fit from the wall heading's turn counts at this share (and beats it)
+)
 FUNDAMENTAL_MIN = 20  # SIFT matches agreeing with one fundamental matrix: the same place
 GOAL_TOP = 40  # goal search: keyframes checked per goal view (VLAD shortlist)
 GOAL_INLIER_CAP = 60  # a match counts at most this many inliers toward its spot
@@ -196,7 +204,7 @@ def scan_pick(prev_scan: np.ndarray, scan: np.ndarray, candidates: list):
     return candidates[best], ambiguous
 
 
-def scan_twist(prev_scan: np.ndarray, scan: np.ndarray, delta, change, picked=None):
+def scan_twist(prev_scan: np.ndarray, scan: np.ndarray, delta, change, picked=None, ticks=5):
     """A collision that twisted the robot (on eval-21-7, 26-48 deg in a photo whose label says
     FORWARD): no candidate fits, or the wall heading turned SCAN_TWIST_CHECK_DEG away from the
     pick's turn. ICP of the wall scans from the wall heading's change (known modulo 90 deg) as
@@ -216,7 +224,7 @@ def scan_twist(prev_scan: np.ndarray, scan: np.ndarray, delta, change, picked=No
             got = scan_match(scan, tree, prev_scan, (x, y, turn))
             if got is not None and (best is None or got[2] > best[2]):
                 best = got
-    if best is None or best[2] < SCAN_TWIST_SHARE:
+    if best is None or best[2] < SCAN_TWIST_SHARE or not plausible(best[0], ticks):
         return None
 
     def score(c) -> int:
@@ -225,6 +233,50 @@ def scan_twist(prev_scan: np.ndarray, scan: np.ndarray, delta, change, picked=No
     if picked is not None and score(best[0]) <= score(picked):
         return None
     return best[0]
+
+
+def plausible(motion, ticks: int) -> bool:
+    """A motion one photo's ticks can make: no further than TWIST_MAX_M a tick (and a little),
+    no more than a quarter turn (on 70594c50463a an ICP fit made 1.5 m and 180 deg of one)."""
+    return (
+        math.hypot(motion[0], motion[1]) <= TWIST_MAX_M * ticks + 0.05
+        and abs(motion[2]) <= math.pi / 2
+    )
+
+
+def keypoint_twist(matcher, prev, feat, prev_scan, scan, change, picked, delta, ticks):
+    """A collision twist the scan alone cannot settle (on 70594c50463a: 35-47 deg in photos
+    labelled FORWARD, the walls' change ambiguous near 45 deg and their ICP share 0.24-0.46):
+    the keypoints' rotation and the wall heading's change agree on a turn (modulo 90 deg the
+    walls are exact) far from the pick's (or, with none, the labels' guess's). The ICP from
+    that turn gives the motion when it stays near it, else a short drive along it."""
+    if change is None:
+        return None
+    picked = picked if picked is not None else delta
+    pa, pb = matcher.match(prev, feat)
+    if len(pa) < 8:
+        return None
+    turn_deg, explained = rotation_fit(pa, pb)
+    if explained < ROT_TWIST_INLIERS:
+        return None
+    rot = math.radians(turn_deg)
+    branch = change + math.pi / 2 * round((rot - change) / (math.pi / 2))
+    if abs(branch - rot) > math.radians(ROT_AGREE_DEG):
+        return None
+    if abs(float(wrap(branch - picked[2]))) < math.radians(ROT_TWIST_DEG):
+        return None
+    if abs(branch) > math.pi / 2:
+        return None
+    if len(prev_scan) >= SCAN_ODO_MIN and len(scan) >= SCAN_ODO_MIN:
+        got = scan_match(scan, cKDTree(prev_scan), prev_scan, (0.0, 0.0, branch))
+        if (
+            got is not None
+            and abs(float(wrap(got[0][2] - branch))) < math.radians(ROT_AGREE_DEG)
+            and plausible(got[0], ticks)
+        ):
+            return got[0]
+    d = ROT_TWIST_DRIVE_M
+    return (d * math.cos(branch / 2), d * math.sin(branch / 2), branch)
 
 
 def team_odometry(job):
@@ -247,6 +299,7 @@ def team_odometry(job):
     for photo, (delta, n_drive, n_turn, heading) in zip(photos, rows, strict=True):
         image = read_image(photo) if ticks > 1 else None
         scan = wall_scan(floor_view(image)) if ticks > 1 else None
+        feat = matcher.features(image) if ticks > 1 else None
         picked, ambiguous = None, False
         if ticks > 1 and prev_scan is not None:
             picked, ambiguous = scan_pick(
@@ -258,7 +311,11 @@ def team_odometry(job):
                 if heading is None or prev_heading is None
                 else float(wrap90(heading - prev_heading))
             )
-            twist = scan_twist(prev_scan, scan, delta, change, picked)
+            twist = scan_twist(prev_scan, scan, delta, change, picked, ticks)
+            if twist is None and prev is not None:
+                twist = keypoint_twist(
+                    matcher, prev, feat, prev_scan, scan, change, picked, delta, ticks
+                )
             if twist is not None:
                 picked, ambiguous = twist, False
         if picked is not None:
@@ -273,7 +330,6 @@ def team_odometry(job):
                 sign = 1.0 if delta[0] >= 0 else -1.0
                 delta = (sign * d * math.cos(change / 2), sign * d * math.sin(change / 2), change)
         prev_heading = heading
-        feat = matcher.features(image) if ticks > 1 else None
         # one tick a photo: the ticks measure the distance (the floor keypoints' shortest
         # motion reads short too often: against approach 5's map of 7334034f4eb3 the ticks
         # are 0.998 of the true distance, the keypoint check made them 0.950, flagging 213
@@ -467,7 +523,7 @@ def trajectory_cells(photos, poses: np.ndarray) -> tuple[set, set]:
 REL_ONE_TICK = True  # on one-tick data too (21-3: drive errors 7/32/14 cm -> 4/18/10)
 REL_TOP = 12  # relative loop closures: VLAD candidates measured per keyframe
 REL_GAP = 12  # ...not keyframes this close along the same drive (odometry's business)
-REL_GATE_M = (None, 1.0)  # ...the estimate must put the pair this close: round 0 none, round 1
+REL_GATE_M = (0.6, 0.4)  # ...the estimate must put the pair this close (round 0, 1: ungated,
 REL_FUNDAMENTAL = (40, 20)  # ...SIFT matches one fundamental matrix explains (per round)
 REL_SCAN_SHARE = 0.6  # ...the wall scans agree this well at the measured relative pose
 REL_AGREE_M, REL_AGREE_RAD = 0.15, math.radians(10)  # ...and with the keypoints' this closely

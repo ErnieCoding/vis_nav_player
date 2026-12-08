@@ -59,7 +59,7 @@ from nav.floor import floor_view
 from nav.geometry import rotation_fit
 from nav.homing import VIEW_TURN
 from nav.matching import Matcher
-from nav.metric_map import ARC_RAD, MetricMap
+from nav.metric_map import ARC_RAD, MetricMap, ticks_per_photo
 from nav.place_recognition import make_recognizer
 from nav.pose_graph import (
     KEY_EVERY,
@@ -93,7 +93,9 @@ TURN_SIGMA_M = 0.001  # ...per tick turned (the camera is not on the axis)
 GATE_SIGMAS, GATE_FLOOR_M = 3.0, 0.03  # a fix this far beyond both uncertainties: doubt
 GATE_RAD = math.radians(20)  # ...or this far off in heading
 YAW_GAIN = 0.5  # a keyframe fix's heading counts this much (the wall heading holds it too)
-LOST_AFTER = 8  # steps without a fix (or doubted ones) before a global search
+LOST_AFTER = 8  # steps without a fix (or doubted ones) before a global search...
+LOST_KEY_AFTER = 8  # ...or without a keypoint fix, whatever the wall scan says (it only refines
+# the estimate near where we think we are: on 7334034f4eb3 it kept a wrong one for 4800 ticks)
 DOUBT_AGREE_M = 0.05  # doubted fixes whose offsets from the prediction agree this closely...
 DOUBT_STREAK = 2  # ...this many times in a row: the prediction is what is wrong (a collision)
 SCAN_NEAR_M = 0.8  # the wall scan is matched against the keyframes' scans this close...
@@ -103,6 +105,11 @@ SCAN_SIGMA_PINNED, SCAN_SIGMA_FREE = 0.01, 0.06  # its error along a pinned / a 
 SCAN_YAW_GAIN = 0.3  # its heading counts this much when both axes are pinned
 REORIENT_SHARE = 0.6  # a re-orientation needs its scan to match this well...
 REORIENT_GAIN = 0.1  # ...and this much better than the believed heading's
+REORIENT_CONFIRM = math.radians(60)  # a bigger one needs the views to agree (looks_like)...
+REORIENT_LOOKS = 12  # ...this many SIFT matches on one fundamental matrix, and more than here
+CHECKIN_FIX_TICKS = 30  # check in only with a goal-view fix this recent...
+CHECKIN_TRIES = 3  # ...unless this many looks around the goal found none
+LOOK_AROUND_TICKS = 26  # a look around: a quarter turn
 REORIENT_TIE = 0.1  # headings whose scans match this close to the best are told apart by the views:
 LOOK_NEAR_M, LOOK_FACING = 0.6, math.radians(40)  # keyframes this close, facing within this,
 LOOK_KEYS = 4  # ...the nearest this many
@@ -173,13 +180,15 @@ class TeamAgent(MetricAgent):
         self.goal_cell = self.map.goal_cell
         self.matcher = Matcher()
         photos = load_photos(data_dir)
-        # the pose graph's keyframes (and their VLAD fingerprints, cached by the map build)
+        # the pose graph's keyframes (and their VLAD fingerprints, cached by the map build);
+        # drives that recorded a photo every few ticks: every photo, so that keyframes stand
+        # as close as one tick a photo's do (every KEY_EVERY-th of those drives' photos stood
+        # up to 75 cm apart: past ROUTE_JUMP_M, so the drives fell apart and no route was found)
+        every = KEY_EVERY if ticks_per_photo(photos) == 1 else 1
         keys = []
         for r in sorted({p.route for p in photos}):
             drive = [p for p in photos if p.route == r]
-            keys += [
-                p.index for k, p in enumerate(drive) if k % KEY_EVERY == 0 or k == len(drive) - 1
-            ]
+            keys += [p.index for k, p in enumerate(drive) if k % every == 0 or k == len(drive) - 1]
         self.key_photos = [photos[i] for i in keys]
         self.key_pose = self.map.poses[keys]
         self.recognizer = make_recognizer("vlad", pose_graph_file(data_dir).parent / "pg_vlad")
@@ -205,6 +214,9 @@ class TeamAgent(MetricAgent):
         self.var = np.full(2, 0.002**2)  # the position's variance along x and y (m^2)
         self.scan_fixes = 0
         self.since_fix = 0
+        self.since_key = 0  # steps without a keypoint fix
+        self.goal_fix_step = None  # the step of the last goal-view fix
+        self.checkin_tries = 0
         self.doubted = 0
         self.fixes = 0
         self.relocs = 0
@@ -397,6 +409,7 @@ class TeamAgent(MetricAgent):
 
     def localize(self, obs: Observation, feat) -> None:
         x, y, yaw = self.pose
+        self.since_key += 1  # accept() zeroes it
         fixes = []  # (sigma, -inliers, pose, reference)
         if math.hypot(self.goal[0] - x, self.goal[1] - y) < GOAL_REF_M:
             for v in range(len(self.goal_views)):
@@ -411,7 +424,7 @@ class TeamAgent(MetricAgent):
                 pose, n, sigma = self.measure(k, feat)
                 if pose is not None:
                     fixes.append((sigma, -n, pose, k))
-        lost = self.since_fix >= LOST_AFTER
+        lost = self.since_fix >= LOST_AFTER or self.since_key >= LOST_KEY_AFTER
         if lost:
             # a global search: VLAD over every keyframe, whatever our estimate
             self.relocs += 1
@@ -449,6 +462,7 @@ class TeamAgent(MetricAgent):
                 self.accept(k, -neg_n)
                 if k < 0:
                     self.goal_fixes += 1
+                    self.goal_fix_step = obs.step
                     self.track_note += f" goal view {-1 - k} fix ({-neg_n}, {100 * sigma:.1f} cm)"
                 return
         self.doubted += 1
@@ -568,6 +582,17 @@ class TeamAgent(MetricAgent):
         turn = wrap(pose[2] - self.pose[2])
         if abs(turn) < math.radians(1) and not force:
             return
+        if abs(turn) > REORIENT_CONFIRM:
+            # a corridor's walls fit its reverse, and a lost estimate fits wrong walls: a big
+            # turn only when the keyframes that way see this frame (on 7334034f4eb3 an
+            # unconfirmed +152 deg one put us 50 cm off, at the goal, and we checked in there)
+            there = self.looks_like(pose, feat)
+            here = self.looks_like(self.pose, feat)
+            if there < REORIENT_LOOKS or there <= here:
+                self.track_note += (
+                    f" walls say {math.degrees(turn):+.0f} deg, views {there} vs {here}"
+                )
+                return
         self.track_note += (
             f" REORIENTED {math.degrees(turn):+.0f} deg ({best[2]:.2f} vs {here_share:.2f}{note})"
         )
@@ -598,6 +623,7 @@ class TeamAgent(MetricAgent):
     def accept(self, k: int, n: int) -> None:
         self.ref, self.ref_n = k, n
         self.fixes += 1
+        self.since_key = 0
         self.since_fix = 0
         self.doubted = 0
         self.share = n / 100.0
@@ -753,6 +779,18 @@ class TeamAgent(MetricAgent):
                     self.final_turns += 1
                     self.status = f"goal view says turn {turn:+.1f} deg"
                     return turn_move(turn)
+        recent = self.goal_fix_step is not None and (
+            self.last_step - self.goal_fix_step <= CHECKIN_FIX_TICKS
+        )
+        if not recent and self.checkin_tries < CHECKIN_TRIES:
+            # facing the goal heading at the goal, the goal views should match: they do not,
+            # so we are not where we think; look around (the global search runs meanwhile)
+            self.checkin_tries += 1
+            self.since_key = max(self.since_key, LOST_KEY_AFTER)
+            self.status = (
+                f"at the goal but no goal view matches: looking around ({self.checkin_tries})"
+            )
+            return (Action.LEFT, LOOK_AROUND_TICKS)
         self.status = f"at the goal ({100 * d:.1f} cm, {err:+.1f} deg): checking in"
         return Action.CHECKIN
 
@@ -835,6 +873,8 @@ class TeamAgent(MetricAgent):
                 "arc_deg": round(math.degrees(self.arc_rad), 2),
                 "fixes": self.fixes,
                 "relocs": self.relocs,
+                "since_key": self.since_key,
+                "checkin_tries": self.checkin_tries,
                 "twists": self.twists,
                 "doubted": self.doubted,
                 "goal_fixes": self.goal_fixes,
