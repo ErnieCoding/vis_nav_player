@@ -1,10 +1,12 @@
 """
-Run any agent on a server challenge, headless, and record everything it does.
+Run any agent on a server challenge and record everything it does.
 
     uv run source/challenge_run.py --agent nav_agent:NavAgent --challenge <id> --tag approach-1
 
-No window and no questions: it starts the session itself (``--yes`` is implied), so only point
-it at practice challenges with unlimited attempts. Writes one folder per run,
+No questions: it starts the session itself (``--yes`` is implied), so only point it at practice
+challenges with unlimited attempts. Headless by default; ``--show`` opens the viewer window and
+the run's live page, as the agents' own scripts do (``--no-browser`` keeps the page closed).
+Writes one folder per run,
 
     results/challenge_runs/<tag>/<challenge>/<YYYYmmdd-HHMMSS>/
       steps.jsonl     one line per act(): step, action, ticks, think time, and the agent's
@@ -25,6 +27,7 @@ import importlib
 import json
 import os
 import subprocess
+import sys
 import time
 import traceback
 from datetime import datetime
@@ -206,22 +209,30 @@ def main() -> None:
     p.add_argument("--data", default=None, help="exploration data folder")
     p.add_argument("--recognizer", default="vlad")
     p.add_argument("--every", type=int, default=25, help="keep every this-many-th frame")
+    p.add_argument(
+        "--show",
+        action="store_true",
+        help="open the viewer window and the run's live page (--no-browser: no page)",
+    )
     args = p.parse_args()
     challenge_id = cli.challenge(args)
     data_dir = cli.exploration_data(args, args.data)
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    out = RESULTS / args.tag / challenge_id / stamp
+    # a folder can't be named "local:7" on Windows
+    out = RESULTS / args.tag / challenge_id.replace(":", "-") / stamp
     out.mkdir(parents=True, exist_ok=True)
     commit = git_commit()
-    print(f"run folder: {out}  (commit {commit})", flush=True)
+    print(f"challenge {challenge_id}  run folder: {out}  (commit {commit})", flush=True)
 
     t_start = time.time()
     agent = build_agent(args.agent, data_dir, args.recognizer)
     built_s = time.time() - t_start
     recorder = Recorder(agent, out, args.every)
-    options = cli.run_options(args)
-    options.update(viewer=False, confirm=False, browser=False)
+    options = cli.run_options(args)  # viewer on; browser unless --no-browser
+    options["confirm"] = False
+    if not args.show:
+        options.update(viewer=False, browser=False)
     started_ms = time.time() * 1000
     result, error = None, None
     try:
@@ -284,4 +295,9 @@ def main() -> None:
 
 if __name__ == "__main__":
     os.environ.setdefault("PYTHONUNBUFFERED", "1")
+    # Piped output on Windows is cp1252, and the SDK's result panel prints a '≤': the run would
+    # crash after the server scored it, and its verdict would never be recorded.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     main()
