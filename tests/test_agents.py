@@ -238,18 +238,23 @@ def test_the_template_agent_is_a_complete_skeleton():
     assert isinstance(caught.value.__cause__, NotImplementedError)
 
 
-def test_dotenv_fills_the_environment_without_overriding_it(tmp_path, monkeypatch):
+def test_dotenv_fills_the_environment_and_wins_over_it(tmp_path, monkeypatch):
     """Two lines in .env are how the key and the challenge reach the scripts. Quotes are
-    allowed, comments and blanks skipped, and anything already in the environment wins."""
+    allowed, comments and blanks skipped, a byte-order mark ignored, and the file wins over a
+    value the environment already has (VS Code puts a copy of .env in each terminal it opens,
+    which goes stale when the file changes); --challenge still wins over both."""
     import cli
 
     env = tmp_path / ".env"
     env.write_text(
-        '# course\nVIS_NAV_API_KEY="k-from-file"\nVIS_NAV_CHALLENGE=abc123\n\nBROKEN LINE\n'
+        '# course\nVIS_NAV_API_KEY="k-from-file"\nVIS_NAV_CHALLENGE=abc123\n\nBROKEN LINE\n',
+        encoding="utf-8-sig",
     )
     monkeypatch.delenv("VIS_NAV_API_KEY", raising=False)
-    monkeypatch.setenv("VIS_NAV_CHALLENGE", "from-shell")
+    monkeypatch.setenv("VIS_NAV_CHALLENGE", "stale-copy")
     cli.load_dotenv(env)
     assert os.environ["VIS_NAV_API_KEY"] == "k-from-file"
-    assert os.environ["VIS_NAV_CHALLENGE"] == "from-shell"
+    assert os.environ["VIS_NAV_CHALLENGE"] == "abc123"
+    monkeypatch.setattr(cli.load_dotenv, "__defaults__", (env,))  # parser() reads this file
+    assert cli.parser("t").parse_args(["--challenge", "flag"]).challenge == "flag"
     cli.load_dotenv(tmp_path / "missing.env")  # absent is fine
