@@ -13,13 +13,17 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def load_dotenv(path: Path = ROOT / ".env") -> None:
-    """Read ``KEY=value`` lines from ``.env`` into the environment, without overriding what is
-    already set. Blank lines and ``#`` comments are skipped; values may be quoted. This is how
-    the key and the challenge id are kept out of shell configuration and shell history: two
-    lines in a file the repository ignores."""
+    """Read ``KEY=value`` lines from ``.env`` into the environment. Blank lines and ``#`` comments
+    are skipped; values may be quoted. This is how the key and the challenge id are kept out of
+    shell configuration and shell history: two lines in a file the repository ignores.
+
+    The file wins over a value the environment already has. VS Code's
+    ``python.terminal.useEnvFile`` copies ``.env`` into each terminal when it opens, so such a
+    value is usually a stale copy: after the challenge in ``.env`` changed, the old one went on
+    being run. To run something else once, pass ``--challenge`` (or ``--api-key``)."""
     if not path.is_file():
         return
-    for raw in path.read_text().splitlines():
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -29,7 +33,7 @@ def load_dotenv(path: Path = ROOT / ".env") -> None:
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
         if key:
-            os.environ.setdefault(key, value)
+            os.environ[key] = value
 
 
 def parser(description: str) -> argparse.ArgumentParser:
